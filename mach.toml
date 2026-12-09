@@ -1,0 +1,77 @@
+[project]
+id = "fetch"
+version = "0.1.0"
+mach = "^7"
+src = "src"
+work = "out/{target.name}/{profile.name}"
+
+[target.linux-x86_64]
+arch = "x86_64"
+sys = "linux"
+abi = "sysv64"
+
+[target.linux-arm64]
+arch = "aarch64"
+sys = "linux"
+abi = "aapcs64"
+
+[target.linux-riscv64]
+arch = "riscv64"
+sys = "linux"
+abi = "lp64d"
+
+[target.windows-x86_64]
+arch = "x86_64"
+sys = "windows"
+abi = "win64"
+
+[target.darwin-x86_64]
+arch = "x86_64"
+sys = "darwin"
+abi = "sysv64"
+
+[target.darwin-aarch64]
+arch = "aarch64"
+sys = "darwin"
+abi = "darwinpcs"
+[profile.debug]
+default = true
+optimize = false
+debug = false
+simd = "scalarize"
+
+[profile.release]
+optimize = true
+debug = false
+simd = "scalarize"
+
+# the library, and the only artifact `mach build .` selects
+[artifact.fetch]
+kind = "static"
+default = true
+export = true
+entry = "lib/fetch.mach"
+out = "{project.work}/lib/libfetch{artifact.suffix}"
+targets = ["*"]
+link = []
+need = []
+
+[dep.std]
+git = "https://github.com/briar-systems/mach-std"
+version = "^10.0.0"
+
+[dep.crypto]
+git = "https://github.com/briar-systems/mach-crypto"
+version = "^0.30.0"
+
+[dep.pki]
+git = "https://github.com/briar-systems/mach-pki"
+version = "^0.5.0"
+
+[dep.tls]
+git = "https://github.com/briar-systems/mach-tls"
+version = "^0.18.0"
+
+[dep.http]
+git = "https://github.com/briar-systems/mach-http"
+version = "^0.26.0"

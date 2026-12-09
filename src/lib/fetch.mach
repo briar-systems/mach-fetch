@@ -1,0 +1,17 @@
+# fetch: an HTTP/1.1 client over TCP and TLS, built from mach-http and mach-tls
+#
+# fetch.client holds the client: a Loop for a thread that drives nothing else,
+# an Exchange per request, and fetch to run one request to its end. the other
+# modules are the plumbing it runs on: the clocks, completion delivery, wakes,
+# per-connection memory and name resolution.
+
+# the process entry the library's tests start from, left out of the library itself
+#[testing]
+use std.runtime;
+use std.types.string.str;
+
+fwd fetch.client;
+fwd fetch.clock;
+fwd fetch.wake;
+
+pub val VERSION: str = $mach.project.version; # the library version

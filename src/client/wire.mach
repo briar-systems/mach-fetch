@@ -1,0 +1,499 @@
+# the client's side of http/1.1, on mach-http's serializer and parser
+#
+# a request goes out through http.h1.serializer and a response comes back
+# through http.h1.parser, so every byte of framing is mach-http's. this module
+# adds what is the client's own: splitting a url, the fields it writes itself
+# (host, user-agent, content-length), refusing a caller field that would
+# reframe the request, and reading a response into the buffer it arrived in.
+#
+# a response's body is decoded in place: each piece the parser hands back is
+# moved to the front of the buffer, behind the bytes still to be read, so a
+# chunked body ends up contiguous with no second buffer. its header fields
+# live in the parser's own storage, untouched by that move.
+
+use http.core.field;
+use http.core.message;
+use http.core.method;
+use http.core.status;
+use http.core.target;
+use http.h1.parser;
+use http.h1.serializer;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view;
+
+pub val MAX_HOST_BYTES:     usize = 253;
+pub val MAX_HEAD_BYTES:     usize = 16384;
+pub val DEFAULT_HTTP_PORT:  u16   = 80;
+pub val DEFAULT_HTTPS_PORT: u16   = 443;
+
+pub def Parse: u8;
+pub val PARSE_OK:         Parse = 1;
+pub val PARSE_INCOMPLETE: Parse = 2;
+pub val PARSE_INVALID:    Parse = 3;
+pub val PARSE_LIMIT:      Parse = 4;
+
+# an absolute url reduced to what a connection needs
+pub rec Target {
+    host:   view.View;
+    path:   view.View;
+    port:   u16;
+    secure: bool;
+}
+
+fun empty_view() view.View {
+    var value: view.View;
+    value.data = nil;
+    value.len  = 0;
+    ret value;
+}
+
+fun prefix_is(url: view.View, at: usize, value: str, length: usize) bool {
+    if (at + length > url.len) { ret false; }
+    var i: usize = 0;
+    for (i < length) {
+        if (url.data[at + i] != value[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+fun digit(c: u8) bool {
+    ret c >= '0' && c <= '9';
+}
+
+# splits an absolute http or https url into host, port, and origin-form path.
+# userinfo is refused rather than ignored, because an authority the caller did
+# not expect must never be reached with credentials the caller did not intend.
+pub fun split_url(url: view.View, output: *Target) bool {
+    if (output == nil) { ret false; }
+    output.host   = empty_view();
+    output.path   = empty_view();
+    output.port   = 0;
+    output.secure = false;
+    if (url.data == nil || url.len == 0) { ret false; }
+    var at: usize = 0;
+    if (prefix_is(url, 0, "https://", 8)) {
+        output.secure = true;
+        output.port   = DEFAULT_HTTPS_PORT;
+        at            = 8;
+    }
+    or (prefix_is(url, 0, "http://", 7)) {
+        output.secure = false;
+        output.port   = DEFAULT_HTTP_PORT;
+        at            = 7;
+    }
+    or { ret false; }
+    val authority_at: usize = at;
+    for (at < url.len && url.data[at] != '/' && url.data[at] != '?'
+        && url.data[at] != '#') {
+        if (url.data[at] == '@') { ret false; }
+        at = at + 1;
+    }
+    var host_end: usize = at;
+    var i:        usize = authority_at;
+    var colon:    usize = at;
+    for (i < at) {
+        if (url.data[i] == ':') { colon = i; }
+        i = i + 1;
+    }
+    if (colon != at) {
+        host_end = colon;
+        var port: usize = 0;
+        var j:    usize = colon + 1;
+        if (j >= at) { ret false; }
+        for (j < at) {
+            if (!digit(url.data[j])) { ret false; }
+            port = port * 10 + (url.data[j] - '0')::usize;
+            if (port > 65535) { ret false; }
+            j = j + 1;
+        }
+        if (port == 0) { ret false; }
+        output.port = port::u16;
+    }
+    if (host_end <= authority_at || host_end - authority_at > MAX_HOST_BYTES) {
+        ret false;
+    }
+    output.host = view.view(?url.data[authority_at], host_end - authority_at);
+    if (at >= url.len || url.data[at] == '#') {
+        output.path = view.view("/", 1);
+        ret true;
+    }
+    var path_end: usize = at;
+    for (path_end < url.len && url.data[path_end] != '#') {
+        path_end = path_end + 1;
+    }
+    if (url.data[at] != '/') { ret false; }
+    output.path = view.view(?url.data[at], path_end - at);
+    ret true;
+}
+
+# a method whose request carries content, so its length is always stated
+fun carries_content(value: method.Kind) bool {
+    ret value == method.POST || value == method.PUT || value == method.PATCH;
+}
+
+fun named(item: *field.Field, name: str, length: usize) bool {
+    ret field.name_equal(item.name, view.view(name, length));
+}
+
+# the fields framing depends on belong to the client
+fun reserved(item: *field.Field) bool {
+    ret named(item, field.HOST, 4) || named(item, field.CONTENT_LENGTH, 14)
+        || named(item, field.TRANSFER_ENCODING, 17)
+        || named(item, field.CONNECTION, 10) || named(item, field.TE, 2)
+        || named(item, field.UPGRADE, 7) || named(item, field.TRAILER, 7)
+        || named(item, "keep-alive", 10) || named(item, "proxy-connection", 16);
+}
+
+# every caller field is a valid name and value and none is one the client
+# writes itself, so nothing a caller supplies can split or reframe the request
+pub fun valid_headers(headers: *field.Field, count: usize) bool {
+    if (count != 0 && headers == nil) { ret false; }
+    var i: usize = 0;
+    for (i < count) {
+        if (!field.valid_name(headers[i].name) || !field.valid_value(headers[i].value)
+            || reserved(?headers[i])) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+fun supplies(headers: *field.Field, count: usize, name: str, length: usize) bool {
+    var i: usize = 0;
+    for (i < count) {
+        if (named(?headers[i], name, length)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+val MAX_LINE_BYTES: usize = 8192;
+val MAX_TRAILERS:   usize = 16;
+val MAX_FIELDS:     usize = 64;
+
+# one parsed response
+# ---
+# status:   the final status
+# fields:   its header fields, in the reader's storage
+# body:     the decoded body, at the front of the response buffer
+# consumed: bytes of the buffer the message took, interim responses included
+# reusable: the connection may carry another exchange: the message delimited
+#           itself and neither side asked to close
+pub rec Parsed {
+    status:   status.Status;
+    fields:   *field.Fields;
+    body:     view.View;
+    consumed: usize;
+    reusable: bool;
+}
+
+# a response being read as its bytes arrive
+# ---
+# parser:   mach-http's response parser
+# line:     the parser's line buffer
+# storage:  the parser's field storage
+# trailers: the parser's trailer fields
+# fed:      bytes of the buffer the parser has taken
+# body:     bytes of decoded body moved to the front of the buffer
+pub rec Reader {
+    parser:   parser.Parser;
+    line:     [MAX_LINE_BYTES]u8;
+    storage:  [MAX_HEAD_BYTES]u8;
+    trailers: [MAX_TRAILERS]field.Field;
+    fed:      usize;
+    body:     usize;
+}
+
+# start reading the response to a request
+# ---
+# r:        the reader
+# request:  the request's method, which decides whether a body may follow
+# items:    storage for the header fields
+# capacity: how many fields items holds
+# limits:   the header field limits
+# max_body: the most body bytes accepted
+# ret:      false when the arguments cannot make a parser
+pub fun begin(r: *Reader, request: method.Kind, items: *field.Field, capacity: usize,
+    limits: field.Limits, max_body: usize) bool {
+    var configured: parser.Limits = parser.limits_default();
+    configured.max_header_bytes = MAX_HEAD_BYTES;
+    configured.max_headers      = limits.max_count;
+    configured.max_trailers     = MAX_TRAILERS;
+    if (configured.max_headers > capacity) { configured.max_headers = capacity; }
+    configured.max_body_bytes = max_body::u64;
+    if (max_body == 0) { configured.max_body_bytes = 1; }
+    r.fed  = 0;
+    r.body = 0;
+
+    ret parser.init_response(?r.parser, request, ?r.line[0], MAX_LINE_BYTES,
+        ?r.storage[0], MAX_HEAD_BYTES, items, capacity, ?r.trailers[0], MAX_TRAILERS,
+        configured);
+}
+
+# read what has arrived of a response
+# ---
+# r:      the reader, begun for this response
+# data:   the response buffer, whose first len bytes have arrived
+# len:    how many bytes have arrived
+# eof:    the peer has closed, which ends a body framed by the close
+# output: the response, once PARSE_OK
+# ret:    PARSE_OK, PARSE_INCOMPLETE, PARSE_LIMIT or PARSE_INVALID
+pub fun read(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Parse {
+    for {
+        val f: parser.Feed = parser.feed(?r.parser, ?data[r.fed], len - r.fed);
+        keep_body(r, data, f);
+        r.fed = r.fed + f.consumed;
+
+        if (f.status == parser.PARSE_ERROR) { ret refused(f.error); }
+        if (f.status == parser.PARSE_MESSAGE) {
+            if (!interim(r)) { ret finished(r, data, output); }
+            parser.reset(?r.parser);
+            r.body = 0;
+            cnt;
+        }
+        # the parser has taken everything it can until more arrives
+        if (f.status == parser.PARSE_NEED_INPUT || (f.consumed == 0 && f.body_length == 0)) { brk; }
+    }
+    if (!eof) { ret PARSE_INCOMPLETE; }
+
+    val last: parser.Feed = parser.finish_eof(?r.parser, true);
+    keep_body(r, data, last);
+    if (last.status != parser.PARSE_MESSAGE) { ret PARSE_INVALID; }
+
+    ret finished(r, data, output);
+}
+
+# move a piece of decoded body to the end of the body so far
+fun keep_body(r: *Reader, data: *u8, f: parser.Feed) {
+    if (f.body_length == 0) { ret; }
+    memory.raw_move((?data[r.body])::ptr, f.body::ptr, f.body_length);
+    r.body = r.body + f.body_length;
+}
+
+# whether the message read was an interim response, which the final one follows
+fun interim(r: *Reader) bool {
+    val code: status.Status = r.parser.parsed.status;
+    ret code >= 100 && code < 200 && code != 101;
+}
+
+fun finished(r: *Reader, data: *u8, output: *Parsed) Parse {
+    val parsed: *parser.Parsed = ?r.parser.parsed;
+    output.status   = parsed.status;
+    output.fields   = ?parsed.fields;
+    output.body     = view.view(data, r.body);
+    output.consumed = r.fed;
+    output.reusable = parsed.plan.keep_alive && parsed.version.minor >= 1;
+
+    ret PARSE_OK;
+}
+
+# the outcome a parser error makes
+fun refused(e: parser.Error) Parse {
+    if (e == parser.ERROR_START_LINE_LIMIT || e == parser.ERROR_HEADER_LINE_LIMIT
+        || e == parser.ERROR_HEADER_BYTES_LIMIT || e == parser.ERROR_TRAILER_BYTES_LIMIT
+        || e == parser.ERROR_CHUNK_LINE_LIMIT || e == parser.ERROR_STORAGE_LIMIT
+        || e == parser.ERROR_BODY_LIMIT) { ret PARSE_LIMIT; }
+
+    ret PARSE_INVALID;
+}
+
+# write one complete request: the head through mach-http's serializer, then the body
+#
+# the client writes host, content-length and, unless the caller gave one,
+# user-agent. the connection stays open for the next request unless the peer
+# closes it.
+# ---
+# kind:         the method
+# target_url:   where the request goes
+# headers:      the caller's fields
+# header_count: how many
+# body:         the content, empty for none
+# user_agent:   the client's user-agent
+# output:       where the request is written
+# capacity:     how many bytes output holds
+# ret:          bytes written, or 0 for a request refused or too large
+pub fun encode_request(kind: method.Kind, target_url: Target,
+    headers: *field.Field, header_count: usize, body: view.View,
+    user_agent: view.View, output: *u8, capacity: usize) usize {
+    if (target_url.host.len == 0 || target_url.path.len == 0)         { ret 0; }
+    if (!valid_headers(headers, header_count))                        { ret 0; }
+    if (body.len != 0 && body.data == nil)                            { ret 0; }
+    if (body.len != 0 && (kind == method.GET || kind == method.HEAD)) { ret 0; }
+    if (header_count + 3 > MAX_FIELDS)                                { ret 0; }
+
+    # host, with the port when it is not the scheme's own
+    var host:     [MAX_HOST_BYTES + 6]u8;
+    var host_len: usize = target_url.host.len;
+    memory.raw_copy((?host[0])::ptr, target_url.host.data::ptr, host_len);
+    if ((target_url.secure && target_url.port != DEFAULT_HTTPS_PORT)
+        || (!target_url.secure && target_url.port != DEFAULT_HTTP_PORT)) {
+        host[host_len] = ':';
+        host_len       = host_len + 1 + decimal(?host[host_len + 1], target_url.port::usize);
+    }
+
+    var items:  [MAX_FIELDS]field.Field;
+    var fields: field.Fields = field.init(?items[0], MAX_FIELDS,
+        field.limits(MAX_FIELDS, MAX_HEAD_BYTES, MAX_LINE_BYTES, MAX_LINE_BYTES));
+    var ok: bool = add(?fields, field.HOST, view.view(?host[0], host_len));
+    if (user_agent.len != 0 && !supplies(headers, header_count, field.USER_AGENT, 10)) {
+        ok = ok && add(?fields, field.USER_AGENT, user_agent);
+    }
+    var i: usize = 0;
+    for (i < header_count) {
+        ok = ok && field.append(?fields, headers[i]) == field.ADD_OK;
+        i  = i + 1;
+    }
+    var length: [24]u8;
+    if (carries_content(kind) || body.len != 0) {
+        ok = ok && add(?fields, field.CONTENT_LENGTH, view.view(?length[0], decimal(?length[0], body.len)));
+    }
+    if (!ok) { ret 0; }
+
+    # the request target is the url's path and query, in origin form
+    var query_at: usize = 0;
+    for (query_at < target_url.path.len && target_url.path.data[query_at] != '?') { query_at = query_at + 1; }
+    var query: view.View = view.view(nil, 0);
+    if (query_at < target_url.path.len) {
+        query = view.view(?target_url.path.data[query_at + 1], target_url.path.len - query_at - 1);
+    }
+    val request_target: target.Target = target.origin(target_url.path,
+        view.view(target_url.path.data, query_at), query);
+
+    var scratch: [MAX_HEAD_BYTES]u8;
+    var s:       serializer.Serializer;
+    if (!serializer.init_request(?s, message.version_h1(1, 1), method.from_kind(kind),
+        request_target, ?fields, nil, ?scratch[0], MAX_HEAD_BYTES)) { ret 0; }
+
+    val w: serializer.Write = serializer.write(?s, output, capacity, body.data, body.len, true);
+    if (w.status != serializer.WRITE_DONE) { ret 0; }
+
+    ret w.written;
+}
+
+# append a field the client writes itself
+# ---
+# fields: where it goes
+# name:   its name
+# value:  its value
+# ret:    false when it does not fit
+fun add(fields: *field.Fields, name: str, value: view.View) bool {
+    val item: field.Field = field.Field{name: view.view(name, str_len(name)), value: value, sensitive: false};
+    ret field.append(fields, item) == field.ADD_OK;
+}
+
+# write n in decimal at out
+# ---
+# out: room for 20 bytes
+# n:   the number
+# ret: bytes written
+fun decimal(out: *u8, n: usize) usize {
+    var digits: [20]u8;
+    var count:  usize = 0;
+    var rest:   usize = n;
+    for {
+        digits[count] = '0' + (rest % 10)::u8;
+        count         = count + 1;
+        rest          = rest / 10;
+        if (rest == 0) { brk; }
+    }
+    var i: usize = 0;
+    for (i < count) {
+        out[i] = digits[count - 1 - i];
+        i      = i + 1;
+    }
+
+    ret count;
+}
+
+#[testing]
+fun test_fields(items: *field.Field, capacity: usize) field.Limits {
+    ret field.limits(capacity, 4096, 256, 1024);
+}
+
+#[testing]
+fun load(data: *u8, text: str) usize {
+    val n: usize = str_len(text);
+    memory.raw_copy(data::ptr, text::ptr, n);
+    ret n;
+}
+
+#[testing]
+fun reads(text: str, request: method.Kind, eof: bool, output: *Parsed, data: *[256]u8) Parse {
+    var items: [16]field.Field;
+    var r:     Reader;
+    if (!begin(?r, request, ?items[0], 16, test_fields(?items[0], 16), 256)) { ret PARSE_INVALID; }
+    ret read(?r, ?data[0][0], load(?data[0][0], text), eof, output);
+}
+
+test split_url__host_port_and_path {
+    var t: Target;
+    if (!split_url(view.view("https://acme.example/dir?q=1", 28), ?t)) { ret 1; }
+    if (!view.view_eq_str(t.host, "acme.example") || t.port != 443
+        || !t.secure || !view.view_eq_str(t.path, "/dir?q=1")) { ret 2; }
+    if (!split_url(view.view("http://127.0.0.1:14001/dir", 26), ?t))   { ret 3; }
+    if (t.port != 14001 || t.secure)                                   { ret 4; }
+    if (!split_url(view.view("https://acme.example", 20), ?t))         { ret 5; }
+    if (!view.view_eq_str(t.path, "/"))                                { ret 6; }
+    if (split_url(view.view("https://user@acme.example/dir", 29), ?t)) { ret 7; }
+    if (split_url(view.view("ftp://acme.example/dir", 22), ?t))        { ret 8; }
+}
+
+test encode_request__writes_the_clients_fields {
+    var t: Target;
+    if (!split_url(view.view("http://127.0.0.1:14001/order?x=1", 32), ?t)) { ret 1; }
+    var headers: [1]field.Field;
+    headers[0] = field.Field{name: view.view("content-type", 12),
+        value: view.view("text/plain", 10), sensitive: false};
+    var out:     [512]u8;
+    val written: usize = encode_request(method.POST, t, ?headers[0], 1,
+        view.view("hi", 2), view.view("fetch", 5), ?out[0], 512);
+    if (written == 0) { ret 2; }
+
+    val wire: view.View = view.view(?out[0], written);
+    if (!view.view_eq_str(wire,
+        "POST /order?x=1 HTTP/1.1\r\nhost: 127.0.0.1:14001\r\nuser-agent: fetch\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nhi")) { ret 3; }
+}
+
+test encode_request__refuses_framing_fields_and_overflow {
+    var t: Target;
+    if (!split_url(view.view("https://api.example/x", 21), ?t)) { ret 1; }
+    var out:    [256]u8;
+    var header: [1]field.Field;
+    header[0] = field.Field{name: view.view("Content-Length", 14), value: view.view("1", 1), sensitive: false};
+    if (encode_request(method.POST, t, ?header[0], 1, view.view("ab", 2), view.view(nil, 0), ?out[0], 256) != 0) { ret 2; }
+    if (encode_request(method.GET, t, nil, 0, view.view("ab", 2), view.view(nil, 0), ?out[0], 256) != 0)         { ret 3; }
+    if (encode_request(method.GET, t, nil, 0, view.view(nil, 0), view.view(nil, 0), ?out[0], 16) != 0)           { ret 4; }
+}
+
+test read__waits_for_a_whole_body {
+    var data: [256]u8;
+    var p:    Parsed;
+    if (reads("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel", method.GET, false, ?p, ?data) != PARSE_INCOMPLETE) { ret 1; }
+    if (reads("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello", method.GET, false, ?p, ?data) != PARSE_OK)       { ret 2; }
+    if (p.status != 200 || !view.view_eq_str(p.body, "hello") || !p.reusable)                                       { ret 3; }
+    if (reads("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel", method.GET, true, ?p, ?data) != PARSE_INVALID)     { ret 4; }
+}
+
+test read__decodes_chunked_in_place {
+    var data: [256]u8;
+    var p:    Parsed;
+    if (reads("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", method.GET, false, ?p, ?data) != PARSE_OK) { ret 1; }
+    if (!view.view_eq_str(p.body, "abcde"))                                                                                                       { ret 2; }
+}
+
+test read__skips_interim_and_honours_close {
+    var data: [256]u8;
+    var p:    Parsed;
+    if (reads("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n", method.POST, false, ?p, ?data) != PARSE_OK) { ret 1; }
+    if (p.status != 204 || p.reusable)                                                                                                         { ret 2; }
+    if (reads("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n", method.HEAD, false, ?p, ?data) != PARSE_OK)                                      { ret 3; }
+    if (p.body.len != 0)                                                                                                                       { ret 4; }
+    if (reads("HTTP/1.1 200 OK\r\n\r\nuntil close", method.GET, true, ?p, ?data) != PARSE_OK)                                                  { ret 5; }
+    if (!view.view_eq_str(p.body, "until close") || p.reusable)                                                                                { ret 6; }
+}

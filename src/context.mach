@@ -1,0 +1,38 @@
+# the context a completion carries back to the operation that submitted it
+#
+# a runtime completion holds one opaque context pointer. every submission
+# here points it at a ConnectionContext, so a completion delivered to the
+# wrong owner is recognised and refused rather than misread.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+val CONTEXT_CONNECTION: u8 = 7;
+
+# a completion's context
+# ---
+# kind:          CONTEXT_CONNECTION once made
+# owner_context: the address of the operation it belongs to
+pub rec ConnectionContext {
+    kind:          u8;
+    owner_context: usize;
+}
+
+# whether a context was made by make_connection_context
+pub fun is_connection_context(context: *ConnectionContext) bool {
+    ret context != nil && context.kind == CONTEXT_CONNECTION;
+}
+
+# make a context for an operation
+# ---
+# context:       the context
+# owner_context: the address of the operation
+# ret:           false when context is nil
+pub fun make_connection_context(context: *ConnectionContext, owner_context: usize) bool {
+    if (context == nil) { ret false; }
+    context.kind          = CONTEXT_CONNECTION;
+    context.owner_context = owner_context;
+    ret true;
+}

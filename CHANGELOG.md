@@ -1,0 +1,10 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-09
+
+### Added
+
+- `fetch.client`: an HTTP/1.1 client over TCP and TLS, with `Loop` for a thread that drives nothing else, `Exchange` for one request at a time, kept connections per host, a size limit, a timeout and peer verification against caller-chosen anchors. It started as hedge's outbound client.
+- Requests are written with mach-http's `h1.serializer` and responses read with its `h1.parser`, so fetch carries no HTTP framing of its own.
