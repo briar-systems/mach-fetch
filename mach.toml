@@ -70,7 +70,7 @@ version = "^0.5.0"
 
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
-version = "^0.18.0"
+version = "^0.19.0"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"

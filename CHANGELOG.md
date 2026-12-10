@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Requires mach-tls `^0.19.0`, so a consumer can use `cert.system.anchors` alongside fetch.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added
