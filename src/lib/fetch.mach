@@ -14,4 +14,4 @@ fwd fetch.client;
 fwd fetch.clock;
 fwd fetch.wake;
 
-pub val VERSION: str = $mach.project.version; # the library version
+pub val VERSION: str = $mach.project.version;  # the library version
