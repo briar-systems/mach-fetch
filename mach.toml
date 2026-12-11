@@ -1,6 +1,6 @@
 [project]
 id = "fetch"
-version = "0.1.3"
+version = "0.1.4"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -24,6 +24,11 @@ abi = "lp64d"
 arch = "x86_64"
 sys = "windows"
 abi = "win64"
+
+[target.windows-aarch64]
+arch = "aarch64"
+sys = "windows"
+abi = "aapcs64win"
 
 [target.darwin-x86_64]
 arch = "x86_64"
