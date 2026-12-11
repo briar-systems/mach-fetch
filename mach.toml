@@ -59,7 +59,7 @@ need = []
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^10.0.0"
-pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
+pin = "2f7223e7c4b5ad71385fc4a26095371c84450762"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
@@ -74,12 +74,12 @@ pin = "00aa1ce6594b9d8c4cc835d1e956403d955f4c19"
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
 version = "^0.19.0"
-pin = "2cc244edd3c2adb8b4ec839c08c19288cd1a54ed"
+pin = "d8f9c1c0e8fc140564a1f2226a3986b9dc6a94c0"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
 version = "^0.26.0"
-pin = "86c4814a2f381cdd257b8f68c15bf6001f259a21"
+pin = "cec723bee5a91c3848c8d3b32eb8161a834ca376"
 
 [dep.encoding]
-pin = "ebaad02fe4acf857f0545ab114e84e4a0bef9e0d"
+pin = "2d12256785b77e3455850fe13f869735e0590f39"
