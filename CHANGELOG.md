@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-11
+
+### Added
+
+- The `windows-aarch64` target, so the library builds and tests on the Windows arm64 host its release runs on.
+
 ## [0.1.3] - 2026-12-11
 
 ### Changed
