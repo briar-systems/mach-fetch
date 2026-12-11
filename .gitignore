@@ -2,3 +2,4 @@ out/
 *.swp
 *~
 .mach-txn-lock
+/dep/
