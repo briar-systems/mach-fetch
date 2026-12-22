@@ -28,6 +28,7 @@ use std.memory.buffers;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.size.usize;
 use tls.record;
 
@@ -173,7 +174,10 @@ pub fun has_woken(value: *Memory) bool {
 # false while any account is still open or any chunk is still held
 pub fun destroy(value: *Memory) bool {
     if (value == nil || !value.made) { ret false; }
-    if (!buffers.dnit(?value.pool))  { ret false; }
+
+    # a release the backing refuses still tears the pool down, so only an open account keeps it
+    val released: err[A.Error] = buffers.dnit(?value.pool);
+    if (sel released.err && sel released.err.invalid) { ret false; }
     value.made = false;
     ret true;
 }
