@@ -2509,6 +2509,43 @@ test body__streams_through_a_window_smaller_than_it {
     ret over_both(long);
 }
 
+# a read can take several short records at once, and the ones after the first are
+# then in memory with nothing due at the socket to say so. a client that waited
+# a turn for each would crawl through a chunked body whose framing comes in
+# records of its own (briar-systems/mach#5517)
+test body__records_already_in_memory_wait_for_no_turn {
+    var d: Duplex;
+    if (!duplex_make(?d, true, 8192) || !duplex_begin(?d, streamed_request())
+        || !duplex_text(?d, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+        || run_until_settled(?d.fixture, 256) != OK || !reading_nothing(?d)) { ret 1; }
+
+    # each chunk in three records, all of them received before any is read
+    var i: usize = 0;
+    for (i < 32) {
+        if (!duplex_text(?d, "1\r\n") || !duplex_text(?d, "x") || !duplex_text(?d, "\r\n")) { ret 2; }
+        i = i + 1;
+    }
+    if (!duplex_text(?d, "0\r\n\r\n") || !reading_nothing(?d)) { ret 3; }
+
+    var turns:  usize  = 0;
+    var bytes:  usize  = 0;
+    var status: Status = OK;
+    for (status != END) {
+        var piece: view.View;
+        status = body(?d.fixture.engine, clock.instant(), ?piece);
+        if (status == PENDING) {
+            turn_fixture(?d.fixture, 10);
+            turns = turns + 1;
+        }
+        or (status != OK && status != END) { ret 4; }
+        bytes = bytes + piece.len;
+        if (turns > 32) { ret 5; }
+    }
+    if (bytes != 32)         { ret 6; }
+    if (!duplex_destroy(?d)) { ret 7; }
+    ret 0;
+}
+
 #[testing]
 fun slow_caller(secure: bool) i32 {
     var d: Duplex;
