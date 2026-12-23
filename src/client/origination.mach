@@ -56,6 +56,8 @@ use tls_config: tls.config;
 use tls_engine: tls.engine;
 use tls_error:  tls.error;
 use tls_record: tls.record;
+#[testing]
+use tls_server: tls.server;
 use tls_stream: tls.stream;
 use tls.tls13;
 use tls_transport: tls.transport;
@@ -680,6 +682,44 @@ pub fun peer_closed(handle: Handle) bool {
 pub fun operating(handle: Handle) bool {
     val value: *Channel = entry(handle);
     ret value != nil && value.current != NONE;
+}
+
+# takes the server's side of a connection, for a test that needs a peer over
+# TLS. its session comes from the same table, and its handle is polled, read,
+# written and released as a client's is. `engine` outlives the session.
+#[testing]
+pub fun serve(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
+    engine: *tls_server.Handshake, configuration: *tls_config.ServerConfig) bool {
+    val handle: Handle = acquire();
+    if (handle.index == NO_SESSION) { ret false; }
+    val index: usize    = handle.index;
+    val value: *Channel = ?channels[index];
+    value.driver = driver;
+    value.socket = socket;
+    clear_session(index);
+    var extra: tls_server.ExtraExtension;
+    extra.kind = 0;
+    extra.data = contracts.Bytes{data: nil, len: 0};
+    if (!operation.bind_operation(?value.operation, ?value.context, (value)::ptr, settle, index)
+        || !open_memory(index, (index::u64 << 32) | handle.generation::u64)
+        || !tls_server.init(engine, configuration, lease(index), extra, 0)
+        || !operation_ok(cancel.make_root(?sessions[index].root, opt[time.Instant].none{}))) { ret false; }
+    sessions[index].root_live = true;
+    sessions[index].lower     = descriptor(index);
+    value.token               = next_token(value);
+    if (!renew_operation_scope(index)
+        || !tls_stream.serve(?sessions[index].stream, engine, lease(index), secret_lease(index),
+        ?sessions[index].lower, ?sessions[index].operation_scope, value.token, index)) { ret false; }
+    sessions[index].stream_started = true;
+    value.current                  = HANDSHAKE;
+    @output                        = handle;
+    ret true;
+}
+
+# ends the sending side as TLS ends one, with a close_notify ahead of the fin
+#[testing]
+pub fun start_end(handle: Handle) Status {
+    ret start(handle, SHUTDOWN, nil, 0);
 }
 
 test acquire__bounded_reusable_stale_safe {

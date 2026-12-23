@@ -3,3 +3,6 @@
 * text=auto eol=lf
 # fuzz inputs are bytes, some of them deliberately CRLF or invalid text
 test/fuzz/corpus/** -text
+# the test identity is der
+test/tls/*.der -text
+test/tls/*.key -text
