@@ -1,6 +1,6 @@
 [project]
 id = "fetch"
-version = "0.1.4"
+version = "0.2.0"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -64,27 +64,27 @@ need = []
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^11.0.0"
-pin = "2f7223e7c4b5ad71385fc4a26095371c84450762"
+pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
-version = "^0.30.0"
-pin = "3a48a17714047694d9075bc6ad79c2ade2137e10"
+version = "^0.31.0"
+pin = "7dbb0693d7af86083b498649c33697486bc247f9"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
-version = "^0.5.0"
-pin = "00aa1ce6594b9d8c4cc835d1e956403d955f4c19"
+version = "^0.6.0"
+pin = "6117a5b39808402d57b71076533798c2bae0281d"
 
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
-version = "^0.19.0"
-pin = "d8f9c1c0e8fc140564a1f2226a3986b9dc6a94c0"
+version = "^0.20.0"
+pin = "5aa1616b52ba98aa34afaac08b7678e6abfa44d6"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.26.0"
-pin = "cec723bee5a91c3848c8d3b32eb8161a834ca376"
+version = "^0.27.0"
+pin = "799930006e289c883de6fa9f5b79454b01e1dca1"
 
 [dep.encoding]
-pin = "2d12256785b77e3455850fe13f869735e0590f39"
+pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"

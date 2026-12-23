@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** the std dependency moves to `^11.0.0`, so a project that also depends on std moves with it. Building needs mach 8.23.0 or later.
+- crypto `^0.31.0`, pki `^0.6.0`, tls `^0.20.0`, http `^0.27.0` are required.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added
