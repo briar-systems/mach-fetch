@@ -7,9 +7,11 @@
 # reframe the request, and reading a response into the buffer it arrived in.
 #
 # a response's body is decoded in place: each piece the parser hands back is
-# moved to the front of the buffer, behind the bytes still to be read, so a
-# chunked body ends up contiguous with no second buffer. its header fields
-# live in the parser's own storage, untouched by that move.
+# moved to the front of the buffer, behind the body already held there, so a
+# chunked body ends up contiguous with no second buffer. everything else that
+# arrived is spent once read, so between reads the buffer holds decoded body and
+# nothing more, and `drop_body` gives the whole of it back. the header fields
+# live in the parser's own storage, untouched by any of this.
 
 use http.core.field;
 use http.core.message;
@@ -177,19 +179,21 @@ val MAX_LINE_BYTES: usize = 8192;
 val MAX_TRAILERS:   usize = 16;
 val MAX_FIELDS:     usize = 64;
 
-# one parsed response
+# the body limit of a response that has none
+pub val NO_LIMIT: u64 = 0xffffffffffffffff;
+
+# one response, filled in as it is read
 # ---
-# status:   the final status
-# fields:   its header fields, in the reader's storage
-# body:     the decoded body, at the front of the response buffer
-# consumed: bytes of the buffer the message took, interim responses included
-# reusable: the connection may carry another exchange: the message delimited
-#           itself and neither side asked to close
+# status:   the final status, once its head has arrived
+# fields:   its header fields, in the reader's storage, nil until its head has arrived
+# body:     the decoded body held at the front of the response buffer
+# reusable: the connection may carry another exchange: the message ended by
+#           delimiting itself, nothing came behind it, and neither side closed
+#           or asked to
 pub rec Parsed {
     status:   status.Status;
     fields:   *field.Fields;
     body:     view.View;
-    consumed: usize;
     reusable: bool;
 }
 
@@ -199,15 +203,13 @@ pub rec Parsed {
 # line:     the parser's line buffer
 # storage:  the parser's field storage
 # trailers: the parser's trailer fields
-# fed:      bytes of the buffer the parser has taken
-# body:     bytes of decoded body moved to the front of the buffer
+# held:     bytes of decoded body at the front of the buffer
 pub rec Reader {
     parser:   parser.Parser;
     line:     [MAX_LINE_BYTES]u8;
     storage:  [MAX_HEAD_BYTES]u8;
     trailers: [MAX_TRAILERS]field.Field;
-    fed:      usize;
-    body:     usize;
+    held:     usize;
 }
 
 # start reading the response to a request
@@ -217,19 +219,18 @@ pub rec Reader {
 # items:    storage for the header fields
 # capacity: how many fields items holds
 # limits:   the header field limits
-# max_body: the most body bytes accepted
+# max_body: the most body bytes accepted, or NO_LIMIT
 # ret:      false when the arguments cannot make a parser
 pub fun begin(r: *Reader, request: method.Kind, items: *field.Field, capacity: usize,
-    limits: field.Limits, max_body: usize) bool {
+    limits: field.Limits, max_body: u64) bool {
     var configured: parser.Limits = parser.limits_default();
     configured.max_header_bytes = MAX_HEAD_BYTES;
     configured.max_headers      = limits.max_count;
     configured.max_trailers     = MAX_TRAILERS;
     if (configured.max_headers > capacity) { configured.max_headers = capacity; }
-    configured.max_body_bytes = max_body::u64;
+    configured.max_body_bytes = max_body;
     if (max_body == 0) { configured.max_body_bytes = 1; }
-    r.fed  = 0;
-    r.body = 0;
+    r.held = 0;
 
     ret parser.init_response(?r.parser, request, ?r.line[0], MAX_LINE_BYTES,
         ?r.storage[0], MAX_HEAD_BYTES, items, capacity, ?r.trailers[0], MAX_TRAILERS,
@@ -237,24 +238,46 @@ pub fun begin(r: *Reader, request: method.Kind, items: *field.Field, capacity: u
 }
 
 # read what has arrived of a response
+#
+# every byte that arrived is taken. whatever the outcome, output holds the head
+# once it has arrived and the body held, pieces ahead of a failure included.
 # ---
 # r:      the reader, begun for this response
-# data:   the response buffer, whose first len bytes have arrived
-# len:    how many bytes have arrived
+# data:   the response buffer: the body held, then what has just arrived
+# len:    how many bytes the two are
 # eof:    the peer has closed, which ends a body framed by the close
-# output: the response, once PARSE_OK
-# ret:    PARSE_OK, PARSE_INCOMPLETE, PARSE_LIMIT or PARSE_INVALID
+# output: the response as far as it has been read
+# ret:    PARSE_OK once it has ended, PARSE_INCOMPLETE, PARSE_LIMIT or PARSE_INVALID
 pub fun read(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Parse {
+    val outcome: Parse = decode(r, data, len, eof, output);
+    output.body = view.view(data, r.held);
+
+    ret outcome;
+}
+
+# give back the body held, which leaves the whole buffer to the next bytes
+pub fun drop_body(r: *Reader) {
+    r.held = 0;
+}
+
+fun decode(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Parse {
+    var at: usize = r.held;
     for {
-        val f: parser.Feed = parser.feed(?r.parser, ?data[r.fed], len - r.fed);
+        val f: parser.Feed = parser.feed(?r.parser, ?data[at], len - at);
         keep_body(r, data, f);
-        r.fed = r.fed + f.consumed;
+        at = at + f.consumed;
 
         if (f.status == parser.PARSE_ERROR) { ret refused(f.error); }
+        if (f.status == parser.PARSE_HEADERS && !interim(r)) {
+            output.status = r.parser.parsed.status;
+            output.fields = ?r.parser.parsed.fields;
+        }
         if (f.status == parser.PARSE_MESSAGE) {
-            if (!interim(r)) { ret finished(r, data, output); }
+            if (!interim(r)) {
+                output.reusable = delimited(r) && at == len && !eof;
+                ret PARSE_OK;
+            }
             parser.reset(?r.parser);
-            r.body = 0;
             cnt;
         }
         # the parser has taken everything it can until more arrives
@@ -262,18 +285,19 @@ pub fun read(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Pars
     }
     if (!eof) { ret PARSE_INCOMPLETE; }
 
+    # a body framed by the close ends here, and any other was cut short
     val last: parser.Feed = parser.finish_eof(?r.parser, true);
-    keep_body(r, data, last);
     if (last.status != parser.PARSE_MESSAGE) { ret PARSE_INVALID; }
+    output.reusable = false;
 
-    ret finished(r, data, output);
+    ret PARSE_OK;
 }
 
-# move a piece of decoded body to the end of the body so far
+# move a piece of decoded body to the end of the body held
 fun keep_body(r: *Reader, data: *u8, f: parser.Feed) {
     if (f.body_length == 0) { ret; }
-    memory.raw_move((?data[r.body])::ptr, f.body::ptr, f.body_length);
-    r.body = r.body + f.body_length;
+    memory.raw_move((?data[r.held])::ptr, f.body::ptr, f.body_length);
+    r.held = r.held + f.body_length;
 }
 
 # whether the message read was an interim response, which the final one follows
@@ -282,15 +306,9 @@ fun interim(r: *Reader) bool {
     ret code >= 100 && code < 200 && code != 101;
 }
 
-fun finished(r: *Reader, data: *u8, output: *Parsed) Parse {
-    val parsed: *parser.Parsed = ?r.parser.parsed;
-    output.status   = parsed.status;
-    output.fields   = ?parsed.fields;
-    output.body     = view.view(data, r.body);
-    output.consumed = r.fed;
-    output.reusable = parsed.plan.keep_alive && parsed.version.minor >= 1;
-
-    ret PARSE_OK;
+# whether the message ended without the close, on a connection both sides keep open
+fun delimited(r: *Reader) bool {
+    ret r.parser.parsed.plan.keep_alive && r.parser.parsed.version.minor >= 1;
 }
 
 # the outcome a parser error makes

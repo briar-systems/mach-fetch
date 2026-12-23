@@ -1,0 +1,150 @@
+# the identity a TLS peer serves in this library's tests
+#
+# test/tls holds a root and a leaf for peer.test, written by its generate.sh.
+# the server's engine and configuration are one per test process, since a record
+# with secrets in it cannot sit in a fixture that is erased to `ptr`.
+
+#[testing]
+use crypto.contracts;
+#[testing]
+use crypto.encoding.keys;
+#[testing]
+use crypto.secret;
+#[testing]
+use system_allocator: crypto.system.allocator;
+#[testing]
+use system_entropy:   crypto.system.entropy;
+#[testing]
+use fetch.client.origination;
+#[testing]
+use pki.cert;
+#[testing]
+use pki.load;
+#[testing]
+use std.net.async;
+#[testing]
+use std.net.tcp;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use tls.cert.credentials;
+#[testing]
+use tls.clock;
+#[testing]
+use tls.config;
+#[testing]
+use tls.server;
+#[testing]
+use tls.session;
+#[testing]
+use tls.tls13;
+
+# the name the leaf is for
+#[testing]
+pub val HOST: str = "peer.test";
+
+#[testing]
+#[embed("../../test/tls/root.der")]
+val ROOT:     [_]u8;
+#[testing]
+#[embed("../../test/tls/leaf.der")]
+val LEAF:     [_]u8;
+#[testing]
+#[embed("../../test/tls/leaf.key")]
+val LEAF_KEY: [48]u8;
+
+#[testing]
+var anchor:        cert.Certificate;
+#[testing]
+var anchors:       cert.TrustStore;
+#[testing]
+var leaf:          cert.Certificate;
+#[testing]
+var key_bytes:     [48]^u8;
+#[testing]
+var key_owner:     secret.Allocator;
+#[testing]
+var key:           keys.PrivateKey;
+#[testing]
+var identity:      credentials.Identity;
+#[testing]
+var generation:    credentials.Generation;
+#[testing]
+var store:         credentials.Store;
+#[testing]
+var alpn:          [1]config.ProtocolName;
+#[testing]
+var versions:      [1]u16;
+#[testing]
+var suites:        [1]tls13.CipherSuite;
+#[testing]
+var groups:        [1]tls13.NamedGroup;
+#[testing]
+var signatures:    [1]tls13.SignatureScheme;
+#[testing]
+var entropy:       secret.Entropy;
+#[testing]
+var time_source:   clock.Source;
+#[testing]
+var configuration: config.ServerConfig;
+#[testing]
+var engine:        server.Handshake;
+
+# the anchors that verify the leaf
+#[testing]
+pub fun trust() *cert.TrustStore {
+    anchor  = cert.Certificate{der: ?ROOT[0], der_len: $length_of(ROOT)};
+    anchors = cert.TrustStore{anchors: ?anchor, len: 1};
+    ret ?anchors;
+}
+
+# serves the leaf over a socket the test accepted, once per test process
+#[testing]
+pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.Stream) bool {
+    var i: usize = 0;
+    for (i < 48) {
+        key_bytes[i] = LEAF_KEY[i];
+        i            = i + 1;
+    }
+    key_owner = system_allocator.make();
+    if (load.private_der(contracts.SecretBytes{data: ?key_bytes[0], len: 48},
+        cert.PKCS8_DER, ?key_owner, ?key) != contracts.OK) { ret false; }
+    leaf     = cert.Certificate{der: ?LEAF[0], der_len: $length_of(LEAF)};
+    identity = credentials.Identity{server_name: contracts.Bytes{data: HOST, len: 9},
+        chain: cert.Chain{certificates: ?leaf, len: 1}, private_key: ?key};
+    generation = credentials.empty_generation();
+    store      = credentials.empty_store();
+    if (credentials.initialize(?generation, ?identity, 1, 0, nil, false) != contracts.OK
+        || credentials.initialize_store(?store, ?generation) != contracts.OK) { ret false; }
+
+    alpn[0]                     = config.ProtocolName{data: "http/1.1", len: 8};
+    versions[0]                 = tls13.VERSION;
+    suites[0]                   = tls13.CHACHA20_POLY1305_SHA256;
+    groups[0]                   = tls13.X25519;
+    signatures[0]               = tls13.ED25519;
+    entropy                     = system_entropy.make();
+    time_source                 = clock.system();
+    configuration               = config.no_server_config();
+    configuration.alpn          = ?alpn[0];
+    configuration.alpn_len      = 1;
+    configuration.credentials   = ?store;
+    configuration.versions      = ?versions[0];
+    configuration.version_len   = 1;
+    configuration.suites        = ?suites[0];
+    configuration.suite_len     = 1;
+    configuration.groups        = ?groups[0];
+    configuration.group_len     = 1;
+    configuration.signatures    = ?signatures[0];
+    configuration.signature_len = 1;
+    configuration.entropy       = ?entropy;
+    configuration.clock         = ?time_source;
+    configuration.limits        = config.production_limits();
+    configuration.replay_policy = session.REPLAY_PERMISSIVE;
+    ret origination.serve(output, driver, socket, ?engine, ?configuration);
+}

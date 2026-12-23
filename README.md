@@ -31,13 +31,87 @@ client.finish(?exchange);
 ```
 
 
+## Streaming a response
+
+A streamed request has its response ready as soon as the status and header
+fields have arrived. The body is then pulled a piece at a time, for as long as
+the peer sends one.
+
+```mach
+val ask: client.Request = client.request_streamed(method.GET, view.view("https://example.com/events", 26));
+if (client.fetch(?loop, ?exchange, ask) != client.OK) { ret 3; }
+
+var piece:  view.View;
+var status: client.Status = client.fetch_body(?loop, ?exchange, ?piece);
+for (status == client.OK) {
+    # piece is decoded body bytes, lent until the next fetch_body
+    status = client.fetch_body(?loop, ?exchange, ?piece);
+}
+# client.END after a whole body, or client.FAILED with client.cause(?exchange)
+client.finish(?exchange);
+```
+
+- **The response buffer is a window.** A body of any size passes through it.
+  Nothing is read from the socket while the caller holds a piece or has yet to
+  ask for the next, so a slow caller slows the peer and memory stays bounded.
+  `max_response_bytes` limits the body, and a stream has no limit unless it is
+  set.
+- **Silence ends a stream, length does not.** `idle_timeout_ns` is how long the
+  exchange may go without progress while it waits on the peer, one minute
+  unless set. Time the caller spends holding a piece does not count. `timeout_ns`
+  still bounds the whole exchange, and `request_streamed` sets it to
+  `clock.UNBOUNDED_NS`, which is none.
+- **An end is not a failure.** `END` means the body arrived whole. A body cut
+  short gives what arrived first and then `FAILED`. Over TLS, a body framed by
+  the close ends only with the peer's own close, so a dropped socket is a cut.
+- **Giving up.** `finish` ends a stream at any point. Its connection is kept
+  for the next request only when the message was read to its end, and is closed
+  otherwise.
+
+`body` is the form that never waits, beside `begin`, `poll` and `turn`. `poll`
+reports `OK` once the head has arrived, and `body` reports `PENDING` when it has
+nothing to give yet. Deliver the runtime's completions with `turn` before
+asking.
+
+
+## Server-sent events
+
+`fetch.events` decodes `text/event-stream` from pieces of any size. It does no
+io, so the bytes can come from a stream or from anywhere else.
+
+```mach
+var storage: [65536]u8;
+var decoder: events.Decoder;
+if (!events.make(?decoder, ?storage[0], 65536)) { ret 4; }
+
+var piece: view.View;
+var event: events.Event;
+for (client.fetch_body(?loop, ?exchange, ?piece) == client.OK) {
+    var status: events.Status = events.next(?decoder, ?piece, ?event);
+    for (status == events.EVENT) {
+        # event.name, event.data and event.id, until the next events.next
+        status = events.next(?decoder, ?piece, ?event);
+    }
+    if (status == events.TOO_LARGE) { brk; }
+}
+```
+
+The storage holds the last event id and the event being read. An event that does
+not fit is `TOO_LARGE`, never cut. An event the stream leaves unfinished is
+dropped, as the standard asks.
+
+To reconnect, wait `events.retry_ms` when the server gave one, send
+`events.last_id` as `last-event-id`, and call `events.restart` for the new
+stream.
+
+
 ## Design
 
 A **loop** (`client.Loop`) is an io runtime, name resolution and one client,
 opened on the thread that drives it. An **exchange** (`client.Exchange`)
 carries one request at a time in buffers the caller owns. `fetch` runs one
-request to its end. `begin`, `poll` and `turn` do the same in steps that never
-wait, for a thread with other work.
+request until its response is ready. `begin`, `poll` and `turn` do the same in
+steps that never wait, for a thread with other work.
 
 - **Trust.** An `https` request is verified against the anchors the loop was
   opened with, for the host the URL names. Without anchors it is refused,
@@ -47,11 +121,14 @@ wait, for a thread with other work.
   depends on is refused.
 - **Responses.** Framing is mach-http's: `content-length`, chunked, decoded
   in place, or the peer closing. Interim `1xx` responses are passed over. A
-  size limit and a timeout fail with their own causes.
+  size limit and a timeout fail with their own causes. A whole response and a
+  streamed one are read the same way, and differ in who empties the buffer: a
+  whole body stays in it, so it has to fit.
 - **Connections.** A connection is kept after a response that delimits
   itself and reused by the next exchange to the same host, port and scheme.
   A kept connection the peer closed is found out by the exchange that reuses
-  it, which reconnects once when its request is safe to send twice.
+  it, which reconnects once when its request is safe to send twice and nothing
+  of a response has arrived.
 
 HTTP/2 and HTTP/3 are not spoken yet.
 

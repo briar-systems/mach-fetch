@@ -2,7 +2,23 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- A response body can be pulled as it arrives. `client.request_streamed` makes a request whose response is ready at its head, and `client.body` or `client.fetch_body` lends the body a piece at a time (#12).
+- `fetch.events` decodes server-sent events from pieces of any size (#12).
+- `Request.idle_timeout_ns` bounds how long an exchange waits on a silent peer (#12).
+
+### Changed
+
+- Only the body counts against `max_response_bytes` and the response buffer, no longer the head and the chunk framing.
+- A connection the peer closed along with its response is not kept.
+
 ### Fixed
+
+- A TLS exchange that times out while reading reports `CAUSE_TIMEOUT`.
+- Over TLS, a body framed by the close needs the peer's close_notify (RFC 9112 section 9.8). A socket that just closes is a cut, `CAUSE_PROTOCOL`.
 
 - The secret memory sources fill in `SecretSource.fn_ready`, which std 11 added, so a caller that asks one for woken accounts gets them. Nothing in fetch asks yet.
 

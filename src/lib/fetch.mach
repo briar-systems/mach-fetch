@@ -12,6 +12,7 @@ use std.types.string.str;
 
 fwd fetch.client;
 fwd fetch.clock;
+fwd fetch.events;
 fwd fetch.wake;
 
 pub val VERSION: str = $mach.project.version;  # the library version
