@@ -352,6 +352,7 @@ fun secret_source(value: *Memory) buffers.SecretSource {
         fn_view:          secret_view,
         fn_lanes:         source_lanes,
         fn_bind:          secret_bind,
+        fn_ready:         source_ready,
     };
 }
 
@@ -528,6 +529,7 @@ pub fun borrowed_secret_source(value: *Borrower) buffers.SecretSource {
         fn_view:          borrowed_view,
         fn_lanes:         borrowed_lanes,
         fn_bind:          borrowed_bind,
+        fn_ready:         borrowed_ready,
     };
 }
 

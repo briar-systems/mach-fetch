@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The secret memory sources fill in `SecretSource.fn_ready`, which std 11 added, so a caller that asks one for woken accounts gets them. Nothing in fetch asks yet.
+
 ## [0.2.0] - 2026-12-22
 
 ### Changed
