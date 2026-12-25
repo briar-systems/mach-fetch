@@ -78,11 +78,9 @@ use io_runtime: std.io.runtime;
 use std.io.wake;
 use std.memory;
 use net_async: std.net.async;
-use std.net.dns;
 use std.net.ip;
-use resolve_types: std.net.resolve.types;
 #[testing]
-use socket_api:    std.net.socket;
+use socket_api: std.net.socket;
 #[testing]
 use std.net.tcp;
 use std.sync.cancel;
@@ -92,7 +90,6 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
-use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
@@ -105,10 +102,6 @@ use tls_transport: tls.transport;
 # how names become addresses, see `literal_addresses` and `system_addresses`
 fwd fetch.client.connection.Addresses;
 fwd fetch.client.connection.ResolveFun;
-
-fun operation_ok(outcome: cancel.Operation) bool {
-    ret sel outcome.ok;
-}
 
 # the connections kept without an exchange. past it the one unused longest closes
 pub val MAX_KEPT:   usize = 8;
@@ -426,40 +419,6 @@ pub fun system_addresses(table: *names.Names) Addresses {
     ret Addresses{ctx: (table)::ptr, resolve: resolve_named};
 }
 
-# resolves one name to one endpoint, blocking the calling thread.
-#
-# this belongs to the moment something is configured, never to a turn of a
-# loop. a program that reaches one host every few weeks resolves it once, at
-# startup, rather than keep a resolver thread for it. a name whose address
-# moves is picked up at the next restart.
-pub fun resolve_now(host: view.View, port: u16, output: *ip.Endpoint) bool {
-    if (output == nil || host.data == nil || host.len == 0
-        || host.len > urls.MAX_HOST_BYTES) { ret false; }
-    var places: endpoints.List;
-    if (endpoints.literal(host, port, ?places)) {
-        @output = places.items[0];
-        ret true;
-    }
-    var text: [256]u8;
-    var i:    usize = 0;
-    for (i < host.len) {
-        text[i] = host.data[i];
-        i       = i + 1;
-    }
-    text[host.len] = 0;
-    # the lookup is bounded by the resolver's own per-server timeout, as it was
-    # before lookups took a scope, so its scope never ends early
-    var scope: cancel.Scope;
-    if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret false; }
-    var v4:       ip.IPv4;
-    val resolved: res[bool, resolve_types.Error] = dns.resolve(?scope, (?text[0])::str, ?v4);
-    cancel.dnit(?scope);
-    if (sel resolved.err) { ret false; }
-    if (!resolved.ok)     { ret false; }
-    @output = ip.endpoint_v4(v4, port);
-    ret true;
-}
-
 # the client stays where it is made: its connections point at it. `addresses`
 # answers the names no route covers.
 pub fun make(client: *Client, addresses: Addresses) bool {
@@ -499,6 +458,15 @@ fun rung(owner: ptr) {
 
 pub fun attached(client: *Client) bool {
     ret client != nil && client.live && client.attached;
+}
+
+# how names no route covers become addresses from here on, for a client made before the
+# runtime that resolves them, see `system_addresses`. it is set while no request is
+# under way
+pub fun set_addresses(client: *Client, addresses: Addresses) bool {
+    if (client == nil || !client.live || addresses.resolve::usize == 0) { ret false; }
+    client.shared.addresses = addresses;
+    ret true;
 }
 
 # the anchors every https peer is verified against. they stay alive and
