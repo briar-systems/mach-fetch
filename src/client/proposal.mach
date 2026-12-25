@@ -10,6 +10,8 @@ use crypto.contracts;
 use crypto.secret;
 use system_entropy: crypto.system.entropy;
 use fetch.client.cause;
+use fetch.client.origins;
+use fetch.client.tickets;
 use pki.cert;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -44,9 +46,23 @@ pub rec Offer {
     http11: bool;
 }
 
+# whom a handshake is with
+# ---
+# at:    the peer, whose host its certificate has to be for
+# trust: the anchors it is verified against, which outlive the engine
+# album: where the client keeps its tickets, or tickets.NO_ALBUM
+# proxy: it is a proxy and not an origin
+pub rec Peer {
+    at:    *origins.Key;
+    trust: *cert.TrustStore;
+    album: u64;
+    proxy: bool;
+}
+
 # ---
 # configuration: what mach-tls is given, pointing at the rest
 # name:          the name the certificate has to be for, `name_len` bytes
+# shelf:         where the peer's tickets are, taken while `made`
 pub rec Proposal {
     configuration: tls_config.ClientConfig;
     entropy:       secret.Entropy;
@@ -58,6 +74,8 @@ pub rec Proposal {
     protocols:     [3]tls_config.ProtocolName;
     name:          [MAX_SERVER_NAME]u8;
     name_len:      usize;
+    shelf:         usize;
+    made:          bool;
 }
 
 fun limits() tls_config.Limits {
@@ -90,12 +108,13 @@ fun offer_protocols(proposal: *Proposal, offer: Offer) usize {
 
 # fill a proposal in
 # ---
-# proposal: the proposal, which stays where it is from here on
-# name:     the name the peer's certificate has to be for
-# trust:    the anchors it is verified against, which outlive the engine
+# proposal: the proposal, zeroed or dropped, which stays where it is until it is dropped
+# peer:     whom it is for
 # offer:    the protocols offered
 # ret:      false when there is no such name or nothing to verify against
-pub fun make(proposal: *Proposal, name: view.View, trust: *cert.TrustStore, offer: Offer) bool {
+pub fun make(proposal: *Proposal, peer: Peer, offer: Offer) bool {
+    val name:  view.View        = origins.host_of(peer.at);
+    val trust: *cert.TrustStore = peer.trust;
     if (trust == nil || trust.len == 0 || name.data == nil || name.len == 0
         || name.len > MAX_SERVER_NAME) { ret false; }
     var i: usize = 0;
@@ -118,6 +137,12 @@ pub fun make(proposal: *Proposal, name: view.View, trust: *cert.TrustStore, offe
     proposal.entropy       = system_entropy.make();
     proposal.clock         = tls_clock.system();
 
+    var role: tickets.Role = tickets.ORIGIN;
+    if (peer.proxy) { role = tickets.PROXY; }
+    or (offer.h3)   { role = tickets.QUIC_ORIGIN; }
+    proposal.shelf = tickets.take(tickets.Label{album: peer.album, role: role, peer: peer.at});
+    proposal.made  = true;
+
     var value: tls_config.ClientConfig;
     value.server_name          = contracts.Bytes{data: ?proposal.name[0], len: proposal.name_len};
     value.alpn                 = ?proposal.protocols[0];
@@ -135,10 +160,17 @@ pub fun make(proposal: *Proposal, name: view.View, trust: *cert.TrustStore, offe
     value.entropy              = ?proposal.entropy;
     value.entropy_context_size = 0;
     value.clock                = ?proposal.clock;
-    value.sessions             = nil;
+    value.sessions             = tickets.store(proposal.shelf);
     value.limits               = limits();
     proposal.configuration     = value;
     ret true;
+}
+
+# give back what a proposal holds, once the engine made of it is gone
+pub fun drop(proposal: *Proposal) {
+    if (!proposal.made) { ret; }
+    tickets.give(proposal.shelf);
+    proposal.made = false;
 }
 
 # why a handshake that failed did
@@ -156,9 +188,13 @@ test make__offers_what_a_peer_may_have {
     var anchor: cert.Certificate;
     var trust:  cert.TrustStore = cert.TrustStore{anchors: ?anchor, len: 1};
     var value:  Proposal;
-    if (make(?value, view.view("", 0), ?trust, Offer{h2: true})
-        || make(?value, view.view("a.example", 9), nil, Offer{h2: true})) { ret 1; }
-    if (!make(?value, view.view("a.example", 9), ?trust, Offer{h2: true, http11: true})) { ret 2; }
+    var at:     origins.Key;
+    val album:  u64             = tickets.open_album();
+    if (make(?value, Peer{at: ?at, trust: ?trust, album: album}, Offer{h2: true})) { ret 1; }
+    at.host[0]  = 'a';
+    at.host_len = 1;
+    if (make(?value, Peer{at: ?at, album: album}, Offer{h2: true}) || value.made)                 { ret 1; }
+    if (!make(?value, Peer{at: ?at, trust: ?trust, album: album}, Offer{h2: true, http11: true})) { ret 2; }
     val made: tls_config.ClientConfig = value.configuration;
     if (made.signatures != ?value.signatures[0] || made.signature_len != SIGNATURES
         || SIGNATURES > tls_config.MAX_SIGNATURE_SCHEMES) { ret 3; }
@@ -170,5 +206,20 @@ test make__offers_what_a_peer_may_have {
     if (made.group_len != 2 || made.groups[0] != tls13.X25519
         || made.groups[1] != tls13.SECP256R1) { ret 5; }
     if (made.client_identity != nil || made.alpn_len != 2 || made.alpn[0].len != 2) { ret 6; }
+
+    # a proxy of the same name and the origin over QUIC have tickets of their own
+    var proxy: Proposal;
+    var quic:  Proposal;
+    var none:  Proposal;
+    if (!make(?proxy, Peer{at: ?at, trust: ?trust, album: album, proxy: true}, Offer{http11: true})
+        || !make(?quic, Peer{at: ?at, trust: ?trust, album: album}, Offer{h3: true})
+        || !make(?none, Peer{at: ?at, trust: ?trust}, Offer{h2: true})) { ret 7; }
+    if (made.sessions == nil || proxy.configuration.sessions == made.sessions
+        || quic.configuration.sessions == made.sessions
+        || quic.configuration.sessions == proxy.configuration.sessions
+        || none.configuration.sessions != nil) { ret 8; }
+    drop(?value);
+    drop(?value);
+    if (value.made) { ret 9; }
     ret 0;
 }

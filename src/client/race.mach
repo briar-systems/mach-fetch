@@ -15,6 +15,7 @@ use fetch.client.cause;
 use fetch.client.endpoints;
 use fetch.client.h3;
 use fetch.client.pipe;
+use fetch.client.proposal;
 use fetch.clock;
 use pki.cert;
 use A: std.allocator;
@@ -67,8 +68,7 @@ pub rec Runner {
 # driver:   submits their steps
 # owner:    what `notify` is called with
 # notify:   tells the owner that something landed or that the next is due
-# name:     the name a peer over QUIC has a certificate for
-# trust:    the anchors that is verified against
+# origin:   whom a session over QUIC is with
 # calls:    the calls a session will carry
 # entrants: the ways, in the order they are tried
 # count:    how many
@@ -83,8 +83,7 @@ pub rec Race {
     driver:   *net_async.Driver;
     owner:    ptr;
     notify:   fun(ptr);
-    name:     view.View;
-    trust:    *cert.TrustStore;
+    origin:   proposal.Peer;
     calls:    *call.List;
     entrants: [MAX_ENTRANTS]Entrant;
     count:    usize;
@@ -122,13 +121,10 @@ pub fun enter(race: *Race, endpoint: ip.Endpoint, quic: bool) {
 
 # begin with the first, as `advance` is called
 # ---
-# name:  the name of the peer, which stays as it is while the race lasts
-# trust: the anchors a peer over QUIC is verified against
-# calls: the calls a session over QUIC will carry
-pub fun begin(race: *Race, name: view.View, trust: *cert.TrustStore, calls: *call.List,
-    now: time.Instant) {
-    race.name    = name;
-    race.trust   = trust;
+# origin: whom a session over QUIC is with, which stays as it is while the race lasts
+# calls:  the calls it will carry
+pub fun begin(race: *Race, origin: proposal.Peer, calls: *call.List, now: time.Instant) {
+    race.origin  = origin;
     race.calls   = calls;
     race.next_at = now;
 }
@@ -197,7 +193,7 @@ fun start(race: *Race, entrant: Entrant, now: time.Instant) {
     @link = runner;
 
     if (entrant.quic) {
-        runner.quic = h3.open(race.heap, race.driver, race.calls, race.name, race.trust,
+        runner.quic = h3.open(race.heap, race.driver, race.calls, race.origin,
             entrant.endpoint, race.owner, race.notify, now);
         if (runner.quic == nil) { drop(race, runner, cause.CAPACITY, tls_error.OK); }
         ret;

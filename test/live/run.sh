@@ -58,6 +58,7 @@ tls = "live"
 [tls.live]
 identity = [{ server_name = "localhost", certificate = "$work/leaf.pem", key = "$work/leaf.key" }]
 default = "localhost"
+[tls.live.resumption]
 [host.secure]
 listener = "secure"
 server_name = "localhost"

@@ -236,61 +236,91 @@ fun secures(relay: *Relay, asker: *script.Asker, speaks: proposal.Offer) bool {
     ret pipe.serve(?relay.line, speaks) && waits(relay, asker, pipe.HANDSHAKE, ?step);
 }
 
-# one request to an https origin through a proxy
+# listens, for a client that finds every name there and goes through a proxy
 # ---
-# over:    the proxy's url, with `@` for its port
-# secured: whether the proxy is spoken to over TLS
-# speaks:  the protocols that the proxy and the origin say they take
+# over: the proxy's url, with `@` for its port
 #[testing]
-fun tunnelled(over: str, secured: bool, speaks: proposal.Offer) i32 {
-    var relay: Relay;
-    var asker: script.Asker;
-    if (!script.open(?asker)) { ret 1; }
+fun relays(relay: *Relay, asker: *script.Asker, over: str) bool {
+    if (!script.open(asker)) { ret false; }
     client.set_addresses(client.client(?asker.loop), client.Addresses{ctx: nil, resolve: nearby});
     val listening: res[tcp.Listener, io_error.Error] = tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
-    if (sel listening.err) { ret 2; }
+    if (sel listening.err) { ret false; }
     relay.listener = listening.ok;
     val bound: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?relay.listener);
-    if (sel bound.err)                                    { ret 3; }
-    if (!through(?asker, over, bound.ok.port, "", false)) { ret 4; }
+    if (sel bound.err) { ret false; }
+    ret through(asker, over, bound.ok.port, "", false);
+}
 
-    val value: client.Request = script.ask(?asker, method.GET, "https://peer.test/x", 0);
-    if (client.begin(?asker.exchange, client.client(?asker.loop), value, clock.instant()) != client.PENDING) { ret 5; }
+# takes the client's connection onto the asker's own loop
+#[testing]
+fun accepts(relay: *Relay, asker: *script.Asker) bool {
     val accepted: res[tcp.Stream, io_error.Error] = tcp.accept_with_flags(?relay.listener,
         socket_api.async_flags());
-    if (sel accepted.err) { ret 6; }
+    if (sel accepted.err) { ret false; }
     var detached: net_async.Detached;
     detached.stream = accepted.ok;
     val adopted: res[tcp.Stream, io_error.Error] = net_async.adopt(?asker.loop.driver, ?detached);
-    if (sel adopted.err) { ret 7; }
-    pipe.make(?relay.line, ?asker.loop.driver, (?relay)::ptr, nothing);
-    if (!pipe.adopt(?relay.line, adopted.ok)) { ret 8; }
+    if (sel adopted.err) { ret false; }
+    pipe.make(?relay.line, ?asker.loop.driver, (relay)::ptr, nothing);
+    ret pipe.adopt(?relay.line, adopted.ok);
+}
+
+#[testing]
+fun hangs_up(relay: *Relay, asker: *script.Asker) bool {
+    pipe.close(?relay.line);
+    var rounds: usize = 0;
+    for (!pipe.closed(?relay.line) && rounds < 500) {
+        client.turn(?asker.loop, 10);
+        rounds = rounds + 1;
+    }
+    ret rounds < 500;
+}
+
+# one request to an https origin through a proxy, on a connection of its own
+# ---
+# secured: whether the proxy is spoken to over TLS
+# speaks:  the protocols that the proxy and the origin say they take
+# resumed: whether the proxy and the origin are both to resume an earlier connection
+# ret:     zero, or what went wrong
+#[testing]
+fun relayed(relay: *Relay, asker: *script.Asker, secured: bool, speaks: proposal.Offer,
+    resumed: bool) i32 {
+    val value: client.Request = script.ask(asker, method.GET, "https://peer.test/x", 0);
+    if (client.begin(?asker.exchange, client.client(?asker.loop), value, clock.instant()) != client.PENDING
+        || !accepts(relay, asker)) { ret 1; }
 
     # the proxy, which may be secured itself
-    if (secured && !secures(?relay, ?asker, speaks))                           { ret 9; }
-    if (!hears(?relay, ?asker, "CONNECT peer.test:443 HTTP/1.1\r\n"))          { ret 10; }
-    if (!says(?relay, ?asker, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")) { ret 11; }
+    if (secured && (!secures(relay, asker, speaks) || pipe.resumed(?relay.line) != resumed)) { ret 2; }
+    if (!hears(relay, asker, "CONNECT peer.test:443 HTTP/1.1\r\n"))                          { ret 3; }
+    if (!says(relay, asker, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"))                 { ret 4; }
 
     # and the origin, which sees nothing of it
-    if (!secures(?relay, ?asker, speaks))              { ret 12; }
-    if (!hears(?relay, ?asker, "GET /x HTTP/1.1\r\n")) { ret 13; }
-    if (!says(?relay, ?asker, HI))                     { ret 14; }
+    if (!secures(relay, asker, speaks) || pipe.resumed(?relay.line) != resumed) { ret 5; }
+    if (!hears(relay, asker, "GET /x HTTP/1.1\r\n"))                            { ret 6; }
+    if (!says(relay, asker, HI))                                                { ret 7; }
     var rounds: usize = 0;
     for (client.poll(?asker.exchange, clock.instant()) == client.PENDING && rounds < 500) {
         client.turn(?asker.loop, 10);
         rounds = rounds + 1;
     }
-    if (!script.answered(?asker, 200, "hi", "https://peer.test/x", 0)) { ret 15; }
+    if (!script.answered(asker, 200, "hi", "https://peer.test/x", 0)) { ret 8; }
+    if (!hangs_up(relay, asker))                                      { ret 9; }
+    client.finish(?asker.exchange);
+    client.close_kept(client.client(?asker.loop));
+    ret 0;
+}
 
-    pipe.close(?relay.line);
-    rounds = 0;
-    for (!pipe.closed(?relay.line) && rounds < 500) {
-        client.turn(?asker.loop, 10);
-        rounds = rounds + 1;
-    }
+# ---
+# over: the proxy's url, with `@` for its port
+#[testing]
+fun tunnelled(over: str, secured: bool, speaks: proposal.Offer) i32 {
+    var relay: Relay;
+    var asker: script.Asker;
+    if (!relays(?relay, ?asker, over)) { ret 1; }
+    val went: i32 = relayed(?relay, ?asker, secured, speaks, false);
+    if (went != 0) { ret 10 + went; }
     tcp.listener_close(?relay.listener);
-    if (rounds == 500)         { ret 16; }
-    if (!script.close(?asker)) { ret 17; }
+    if (!script.close(?asker)) { ret 2; }
     ret 0;
 }
 
@@ -305,4 +335,30 @@ test proxies__an_https_origin_through_a_proxy_over_tls {
 # many servers leave the protocol unsaid, which is HTTP/1.1
 test proxies__peers_that_say_nothing_of_protocols {
     ret tunnelled("https://peer.test:@", true, proposal.Offer{});
+}
+
+# the proxy and the origin, which are known by one name, are each resumed with what
+# they gave out themselves
+test proxies__both_ways_resume_what_they_know {
+    var relay:  Relay;
+    var asker:  script.Asker;
+    val speaks: proposal.Offer = proposal.Offer{http11: true};
+    if (!tls_peer.give_tickets() || !relays(?relay, ?asker, "https://peer.test:@")) { ret 1; }
+    val asking: *client.Client = client.client(?asker.loop);
+    var went:   i32            = relayed(?relay, ?asker, true, speaks, false);
+    if (went != 0) { ret 10 + went; }
+    went = relayed(?relay, ?asker, true, speaks, true);
+    if (went != 0 || client.resumptions(asking) != 1) { ret 20 + went; }
+
+    # a ticket that is refused costs nothing but itself
+    if (!tls_peer.give_tickets()) { ret 2; }
+    went = relayed(?relay, ?asker, true, speaks, false);
+    if (went != 0) { ret 30 + went; }
+
+    # and one given under other anchors is not offered
+    if (!client.set_trust(asking, tls_peer.trust())) { ret 3; }
+    went = relayed(?relay, ?asker, true, speaks, false);
+    if (went != 0 || client.resumptions(asking) != 1) { ret 40 + went; }
+    tcp.listener_close(?relay.listener);
+    if (!script.close(?asker)) { ret 4; }
 }

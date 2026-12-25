@@ -19,9 +19,17 @@ use fetch.client.origination;
 #[testing]
 use fetch.client.proposal;
 #[testing]
+use fetch.memory;
+#[testing]
 use pki.cert;
 #[testing]
 use pki.load;
+#[testing]
+use A: std.allocator;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.memory.buffers;
 #[testing]
 use std.types.bool.bool;
 #[testing]
@@ -32,6 +40,8 @@ use std.types.bool.true;
 use std.types.size.usize;
 #[testing]
 use std.types.string.str;
+#[testing]
+use tls.buffer;
 #[testing]
 use tls.cert.credentials;
 #[testing]
@@ -50,6 +60,9 @@ use tls_transport: tls.transport;
 # the name the leaf is for
 #[testing]
 pub val HOST: str = "peer.test";
+
+#[testing]
+val MAX_SERVED: usize = 8;
 
 #[testing]
 #[embed("../../test/tls/root.der")]
@@ -96,9 +109,27 @@ var time_source:   clock.Source;
 #[testing]
 var configuration: config.ServerConfig;
 #[testing]
-var engines:       [2]server.Handshake;
+var engines:       [MAX_SERVED]server.Handshake;
 #[testing]
 var served:        usize;
+
+# what the keys that seal tickets are kept in
+#[testing]
+val RING_BYTES: usize = 65536;
+#[testing]
+var heap:       A.Allocator;
+#[testing]
+var pool:       memory.Memory;
+#[testing]
+var borrower:   memory.Borrower;
+#[testing]
+var account:    buffers.Account;
+#[testing]
+var secrets:    buffers.SecretSource;
+#[testing]
+var rings:      [2]session.KeyRing;
+#[testing]
+var ring:       usize;
 
 # the anchors that verify the leaf
 #[testing]
@@ -108,15 +139,35 @@ pub fun trust() *cert.TrustStore {
     ret ?anchors;
 }
 
-# serves the leaf over what the test accepted, twice in a test process: once to be a
-# proxy and once to be the origin behind it
+# has the peer give out tickets from now on, and take none that it gave out before
+#[testing]
+pub fun give_tickets() bool {
+    if (!pool.made) {
+        page.make(?heap);
+        if (!memory.make(?pool, RING_BYTES * 2, ?heap)) { ret false; }
+        var budgets: memory.Budgets = memory.no_budgets();
+        budgets.lanes[memory.LANE_TLS::usize] = RING_BYTES;
+        memory.borrower(?borrower, ?pool, 1, 0, budgets);
+        secrets = memory.borrowed_secret_source(?borrower);
+        if (!memory.open(?borrower, ?account)) { ret false; }
+    }
+    or { ring = ring + 1; }
+    entropy     = system_entropy.make();
+    time_source = clock.system();
+    var now: clock.Moment;
+    ret ring < 2 && clock.read(?time_source, ?now)
+        && session.keyring_init(?rings[ring], buffer.SecretLease{source: ?secrets,
+        account: ?account, lane: memory.LANE_TLS}, ?entropy, now, 3600, 3600, 3600);
+}
+
+# serves the leaf over what the test accepted, up to MAX_SERVED times in a test process
 # ---
 # speaks: the protocols it takes, http/2 before http/1.1. a client that offers none
 #         of them is refused, and with none at all it says nothing of protocols
 #[testing]
 pub fun serve(output: *origination.Handle, lower: *tls_transport.Transport,
     speaks: proposal.Offer, owner: ptr, notify: origination.NotifyFun) bool {
-    if (served == 0 && !identify()) { ret false; }
+    if (served == MAX_SERVED || (served == 0 && !identify())) { ret false; }
     speak(speaks);
     served = served + 1;
     ret origination.serve(output, lower, ?engines[served - 1], ?configuration, owner, notify);
@@ -177,6 +228,10 @@ fun speak(speaks: proposal.Offer) {
     configuration.clock         = ?time_source;
     configuration.limits        = config.production_limits();
     configuration.replay_policy = session.REPLAY_PERMISSIVE;
+    if (pool.made) {
+        configuration.tickets                = ?rings[ring];
+        configuration.tickets_per_connection = 1;
+    }
 }
 
 # gives back what the last handshake still holds when it failed, once its stream is

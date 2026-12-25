@@ -207,15 +207,13 @@ fun descend(pipe: *Pipe, output: *tls_transport.Transport) bool {
 # TLS there, for a peer behind the first
 # ---
 # pipe:  the pipe, connected, with nothing under way
-# name:  the name the peer's certificate has to be for
-# trust: the anchors it is verified against
+# peer:  whom it is with
 # offer: the protocols offered
 # ret:   cause.NONE, or why it cannot start
-pub fun secure(pipe: *Pipe, name: view.View, trust: *cert.TrustStore,
-    offer: proposal.Offer) cause.Cause {
+pub fun secure(pipe: *Pipe, peer: proposal.Peer, offer: proposal.Offer) cause.Cause {
     var lower: tls_transport.Transport;
     if (!descend(pipe, ?lower)) { ret cause.CAPACITY; }
-    if (origination.begin(?pipe.tls, ?lower, name, trust, offer,
+    if (origination.begin(?pipe.tls, ?lower, peer, offer,
         (pipe)::ptr, tls_landed) != origination.PENDING) {
         if (origination.live() == origination.capacity()) { ret cause.CAPACITY; }
         ret cause.HANDSHAKE;
@@ -223,6 +221,11 @@ pub fun secure(pipe: *Pipe, name: view.View, trust: *cert.TrustStore,
     pipe.secured                      = true;
     pipe.slots[HANDSHAKE].outstanding = true;
     ret cause.NONE;
+}
+
+# whether the TLS on top resumed an earlier connection
+pub fun resumed(pipe: *Pipe) bool {
+    ret pipe.secured && origination.resumed(pipe.tls);
 }
 
 # starts to read what arrives next into `buffer`, which stays as it is until the

@@ -89,6 +89,8 @@ pub val CLOSED: State = 8;
 # plane:     woken when something happens to a call
 # addresses: answers the names no route covers
 # trust:     the anchors a peer is verified against
+# album:     where the tickets of the peers those verified are
+# resumed:   how many connections resumed with one
 # known:     what the origins speak
 pub rec Shared {
     heap:      A.Allocator;
@@ -96,6 +98,8 @@ pub rec Shared {
     plane:     wake.Waker;
     addresses: Addresses;
     trust:     *cert.TrustStore;
+    album:     u64;
+    resumed:   u64;
     known:     origins.Table;
 }
 
@@ -403,8 +407,7 @@ fun set_off(connection: *Connection, places: *endpoints.List, now: time.Instant)
         race.enter(?connection.race, places.items[i], false);
         i = i + 1;
     }
-    race.begin(?connection.race, origins.host_of(?plan.origin), shared.trust,
-        ?connection.calls, now);
+    race.begin(?connection.race, peer_at(connection, ?plan.origin), ?connection.calls, now);
     connection.state = CONNECTING;
 }
 
@@ -433,11 +436,16 @@ fun reached(connection: *Connection, now: time.Instant) {
     entered(connection, now);
 }
 
+# whom TLS is with at `who`, the origin or the proxy the way leads through
+fun peer_at(connection: *Connection, who: *origins.Key) proposal.Peer {
+    ret proposal.Peer{at: who, trust: connection.shared.trust, album: connection.shared.album,
+        proxy: who == ?connection.plan.via.at};
+}
+
 # put TLS on the line, with the peer named by `who` whatever its address is
 fun secure(connection: *Connection, state: State, who: *origins.Key, offer: proposal.Offer,
     now: time.Instant) {
-    val why: cause.Cause = pipe.secure(connection.line, origins.host_of(who),
-        connection.shared.trust, offer);
+    val why: cause.Cause = pipe.secure(connection.line, peer_at(connection, who), offer);
     if (why != cause.NONE) {
         fail_opening(connection, insecure(connection, why), now);
         ret;
@@ -591,6 +599,10 @@ fun opened(connection: *Connection, speaks: version.Version, now: time.Instant) 
     connection.speaks = speaks;
     if (connection.plan.asked == version.ANY) {
         origins.learn(?connection.shared.known, ?connection.plan.origin, speaks, now);
+    }
+    if ((connection.quic != nil && h3.resumed(connection.quic))
+        || (connection.quic == nil && connection.plan.secured && pipe.resumed(connection.line))) {
+        connection.shared.resumed = connection.shared.resumed + 1;
     }
     if (speaks == version.HTTP2) {
         connection.session = h2.open(?connection.shared.heap, connection.line,

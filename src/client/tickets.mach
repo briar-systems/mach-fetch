@@ -1,0 +1,245 @@
+# the tickets a client was given to resume TLS with
+#
+# a server hands a client tickets over a connection, and a later connection that
+# offers one skips the certificate and its verification. what vouches for the peer is
+# then the first handshake, so a ticket is only good for whoever that was with, as it
+# was verified: tickets are kept on a shelf for each peer, and a shelf belongs to one
+# album, which stands for one client and the anchors it trusts. a client that trusts
+# others closes its album and opens a new one.
+#
+# mach-tls keeps the tickets themselves, and each leaves its shelf when it is offered.
+# they hold secrets, which a record routed as `ptr` cannot, so the shelves are in one
+# table that every client on every thread shares, and a session names its own by a
+# number. an engine saves into its shelf as long as it lives. a shelf in use is
+# therefore never given to another peer, and one of a closed album only takes nothing
+# more.
+
+use fetch.client.origins;
+#[testing]
+use fetch.client.url;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+#[testing]
+use std.types.view;
+use tls.session;
+
+# the shelves there are, of which the one unused longest is cleared for another peer
+val     MAX_SHELVES: usize = 64;
+pub val NO_SHELF:    usize = MAX_SHELVES;
+# the album of whoever keeps no tickets
+pub val NO_ALBUM: u64 = 0;
+
+# how a peer is spoken to. a server keeps apart what it gives out in each
+pub def Role: u8;
+pub val ORIGIN: Role = 1;
+# the origin over QUIC
+pub val QUIC_ORIGIN: Role = 2;
+pub val PROXY:       Role = 3;
+
+# whose tickets to use, and for whom
+# ---
+# album: the client's, or NO_ALBUM
+# role:  how the peer is spoken to
+# peer:  the peer
+pub rec Label {
+    album: u64;
+    role:  Role;
+    peer:  *origins.Key;
+}
+
+# ---
+# store: the tickets, which takes and gives none unless `held`
+# held:  the shelf is for `peer`
+# album: whose it is
+# role:  how the peer is spoken to
+# peer:  the peer
+# users: the engines that may still save into it
+# used:  the use it was last put to, counted over the table
+rec Shelf {
+    store: session.ClientStore;
+    held:  bool;
+    album: u64;
+    role:  Role;
+    peer:  origins.Key;
+    users: usize;
+    used:  u64;
+}
+
+var shelves:    [MAX_SHELVES]Shelf;
+var uses:       u64;
+var last_album: u64;
+var table:      mutex.Mutex;
+
+# an album of its own for a client and the anchors it has from now on
+pub fun open_album() u64 {
+    mutex.lock(?table);
+    last_album = last_album + 1;
+    val album: u64 = last_album;
+    mutex.unlock(?table);
+    ret album;
+}
+
+# forget every ticket of an album, and take no more for it
+pub fun close_album(album: u64) {
+    if (album == NO_ALBUM) { ret; }
+    mutex.lock(?table);
+    var i: usize = 0;
+    for (i < MAX_SHELVES) {
+        if (shelves[i].held && shelves[i].album == album) { clear(?shelves[i]); }
+        i = i + 1;
+    }
+    mutex.unlock(?table);
+}
+
+fun clear(shelf: *Shelf) {
+    session.client_store_destroy(?shelf.store);
+    shelf.held = false;
+}
+
+fun is_for(shelf: *Shelf, label: Label) bool {
+    ret shelf.held && shelf.album == label.album && shelf.role == label.role
+        && shelf.peer.port == label.peer.port
+        && origins.same_host(?shelf.peer.host[0], shelf.peer.host_len, origins.host_of(label.peer));
+}
+
+# the shelf for a peer, cleared of another's when it has none yet
+fun choose(label: Label) usize {
+    var chosen: usize = NO_SHELF;
+    var i:      usize = 0;
+    for (i < MAX_SHELVES) {
+        if (is_for(?shelves[i], label)) { ret i; }
+        if (shelves[i].users == 0 && (chosen == NO_SHELF
+            || (shelves[chosen].held && !shelves[i].held)
+            || (shelves[chosen].held == shelves[i].held && shelves[i].used < shelves[chosen].used))) {
+            chosen = i;
+        }
+        i = i + 1;
+    }
+    if (chosen == NO_SHELF) { ret NO_SHELF; }
+
+    if (shelves[chosen].held) { clear(?shelves[chosen]); }
+    session.client_store_init(?shelves[chosen].store);
+    shelves[chosen].album = label.album;
+    shelves[chosen].role  = label.role;
+    shelves[chosen].peer  = @label.peer;
+    shelves[chosen].held  = true;
+    ret chosen;
+}
+
+# take the shelf for a peer into use for one engine
+# ---
+# ret: the shelf, to give back once the engine is gone, or NO_SHELF when there is no
+#      album or every shelf is another's
+pub fun take(label: Label) usize {
+    if (label.album == NO_ALBUM || label.peer == nil) { ret NO_SHELF; }
+    mutex.lock(?table);
+    val shelf: usize = choose(label);
+    if (shelf != NO_SHELF) {
+        uses                 = uses + 1;
+        shelves[shelf].used  = uses;
+        shelves[shelf].users = shelves[shelf].users + 1;
+    }
+    mutex.unlock(?table);
+    ret shelf;
+}
+
+# the tickets on a shelf in use, or nil for NO_SHELF
+pub fun store(shelf: usize) *session.ClientStore {
+    if (shelf >= MAX_SHELVES) { ret nil; }
+    ret ?shelves[shelf].store;
+}
+
+pub fun give(shelf: usize) {
+    if (shelf >= MAX_SHELVES) { ret; }
+    mutex.lock(?table);
+    shelves[shelf].users = shelves[shelf].users - 1;
+    mutex.unlock(?table);
+}
+
+#[testing]
+fun peer(output: *origins.Key, text: str) *origins.Key {
+    var target: url.Target;
+    url.split(view.view(text, str_len(text)), ?target);
+    origins.key(output, target);
+    ret output;
+}
+
+test take__one_shelf_for_each_peer_of_each_album {
+    var a:     origins.Key;
+    var b:     origins.Key;
+    var other: origins.Key;
+    peer(?a, "https://a.test/");
+    peer(?b, "https://b.test/");
+    peer(?other, "https://a.test:444/");
+    val mine:   u64   = open_album();
+    val theirs: u64   = open_album();
+    val first:  usize = take(Label{album: mine, role: ORIGIN, peer: ?a});
+    if (first == NO_SHELF || take(Label{album: mine, role: ORIGIN, peer: ?a}) != first) { ret 1; }
+    if (take(Label{album: mine, role: ORIGIN, peer: ?b}) == first
+        || take(Label{album: mine, role: ORIGIN, peer: ?other}) == first
+        || take(Label{album: mine, role: PROXY, peer: ?a}) == first
+        || take(Label{album: mine, role: QUIC_ORIGIN, peer: ?a}) == first
+        || take(Label{album: theirs, role: ORIGIN, peer: ?a}) == first) { ret 2; }
+    if (take(Label{album: NO_ALBUM, role: ORIGIN, peer: ?a}) != NO_SHELF || store(NO_SHELF) != nil) { ret 3; }
+}
+
+test close_album__leaves_a_shelf_in_use_to_its_engine {
+    var a: origins.Key;
+    peer(?a, "https://a.test/");
+    val album:  u64   = open_album();
+    val shelf:  usize = take(Label{album: album, role: ORIGIN, peer: ?a});
+    var ticket: session.Ticket;
+    ticket.valid            = true;
+    ticket.identity_len     = 1;
+    ticket.secret_len       = 32;
+    ticket.lifetime_seconds = 60;
+    if (!session.client_store_save(store(shelf), ?ticket)
+        || session.client_store_count(store(shelf)) != 1) { ret 1; }
+
+    # what the engine saves from here on is not kept, and nobody else has its shelf
+    close_album(album);
+    if (session.client_store_save(store(shelf), ?ticket)
+        || session.client_store_count(store(shelf)) != 0) { ret 2; }
+    val next:  Label = Label{album: open_album(), role: ORIGIN, peer: ?a};
+    val taken: usize = take(next);
+    if (taken == shelf || taken == NO_SHELF) { ret 3; }
+    give(shelf);
+    if (shelves[shelf].users != 0 || shelves[shelf].held) { ret 4; }
+}
+
+test take__clears_the_shelf_unused_longest {
+    var key:   origins.Key;
+    var kept:  origins.Key;
+    val album: u64 = open_album();
+    peer(?kept, "https://kept.test/");
+    val busy: usize = take(Label{album: album, role: ORIGIN, peer: ?kept});
+    peer(?key, "https://a.test/");
+    val oldest: usize = take(Label{album: album, role: ORIGIN, peer: ?key});
+    give(oldest);
+    var i: usize = 2;
+    for (i < MAX_SHELVES) {
+        key.port = i::u16;
+        give(take(Label{album: album, role: ORIGIN, peer: ?key}));
+        i = i + 1;
+    }
+
+    # the one before it is older, and in use
+    key.port = 1000;
+    if (take(Label{album: album, role: ORIGIN, peer: ?key}) != oldest) { ret 1; }
+    if (take(Label{album: album, role: ORIGIN, peer: ?kept}) != busy)  { ret 2; }
+    i = 2;
+    for (i < MAX_SHELVES) {
+        key.port = (2000 + i)::u16;
+        if (take(Label{album: album, role: ORIGIN, peer: ?key}) == NO_SHELF) { ret 3; }
+        i = i + 1;
+    }
+    key.port = 3000;
+    if (take(Label{album: album, role: ORIGIN, peer: ?key}) != NO_SHELF) { ret 4; }
+}

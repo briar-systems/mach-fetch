@@ -241,15 +241,14 @@ fun open_memory(core: *Core, heap: *A.Allocator) bool {
 # heap:   where the session comes from, and its pool
 # driver: submits its steps
 # calls:  the calls it will carry, which stay where they are until `end`
-# name:   the name the peer's certificate has to be for
-# trust:  the anchors it is verified against
-# peer:   where it is
+# origin: whom it is with
+# peer:   where that is
 # owner:  what notify is called with
 # notify: called when something has landed
 # now:    the time
 # ret:    the session, or nil when there is no memory or no socket for one
-pub fun open(heap: *A.Allocator, driver: *net_async.Driver, calls: *call.List, name: view.View,
-    trust: *cert.TrustStore, peer: ip.Endpoint, owner: ptr, notify: fun(ptr),
+pub fun open(heap: *A.Allocator, driver: *net_async.Driver, calls: *call.List,
+    origin: proposal.Peer, peer: ip.Endpoint, owner: ptr, notify: fun(ptr),
     now: time.Instant) *Session {
     val made: res[*Session, A.Error] = A.allocate[Session](heap, 1);
     if (sel made.err) { ret nil; }
@@ -273,7 +272,7 @@ pub fun open(heap: *A.Allocator, driver: *net_async.Driver, calls: *call.List, n
         ret nil;
     }
     session.local = datagrams.local(?session.line);
-    val why: cause.Cause = quic.begin(?core.quic, name, trust, session.local, peer, limits(),
+    val why: cause.Cause = quic.begin(?core.quic, origin, session.local, peer, limits(),
         ?core.borrower, now);
     if (why != cause.NONE) {
         session.state = LOST;
@@ -282,6 +281,11 @@ pub fun open(heap: *A.Allocator, driver: *net_async.Driver, calls: *call.List, n
     }
     advance(session, now);
     ret session;
+}
+
+# whether an open session resumed an earlier connection
+pub fun resumed(session: *Session) bool {
+    ret quic.resumed(?core_of(session).quic);
 }
 
 fun landed(context: ptr) {

@@ -169,6 +169,10 @@ steps that never wait, for a thread with other work.
 - **Trust.** An `https` request is verified against the anchors the loop was
   opened with, for the host the URL names. Without anchors it is refused,
   never sent unverified.
+- **Resuming.** A new connection offers the peer a ticket it gave out before,
+  which spares both sides the certificate. A ticket stays with one client, one
+  peer and the anchors that peer was verified against, is offered once, and is
+  kept in memory alone. Where it is refused the handshake goes on in full.
 - **Versions.** An `https` origin is offered HTTP/2 beside HTTP/1.1 and chooses.
   Once one of its responses has said, with `alt-svc`, that it speaks HTTP/3 too,
   the next connection to it is tried over QUIC. TCP is tried beside it when
