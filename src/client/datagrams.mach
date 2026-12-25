@@ -1,0 +1,281 @@
+# the packets of one connection over UDP: a socket, and the one peer it talks to
+#
+# it is to QUIC what a pipe is to a stream of bytes. packets arrive and leave
+# many at a time, each way in room of its own: what has landed is read in place
+# until `receive` asks for more, and what is to go is written in place until
+# `send` takes it. `notify` is called when either has landed.
+#
+# the network owes a packet nothing, so one that cannot be sent is as good as
+# lost on the way, and only a receive that fails ends the connection. packets from
+# anyone but the peer are dropped here.
+#
+# it is closed as a pipe is: what is under way lands first, then the socket goes.
+
+use std.chrono.time;
+use io_error:   std.io.error;
+use io_route:   std.io.route;
+use io_runtime: std.io.runtime;
+use net_async:  std.net.async;
+use net_types:  std.net.async.types;
+use std.net.ip;
+use socket_api: std.net.socket;
+use std.net.udp;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the largest packet either way, which is what an Ethernet carries
+pub val PACKET_BYTES: usize = 1500;
+# how many land or leave at once
+pub val BATCH: usize = 16;
+# what the system may hold for a connection between two of its turns, as far as
+# it allows
+val RECEIVE_BUFFER_BYTES: u32 = 2097152;
+
+val RECEIVE: usize = 0;
+val SEND:    usize = 1;
+val CLOSE:   usize = 2;
+val STEPS:   usize = 3;
+
+# called when a step may have landed
+pub def NotifyFun: fun(ptr);
+
+# ---
+# driver:      submits its steps
+# owner:       what `notify` is called with
+# notify:      tells the owner that something has landed
+# bindings:    where each step lands
+# outstanding: which are under way
+# scope:       cancels them, while scope_live
+# socket:      the socket, while socket_live
+# peer:        whom it talks to
+# arrived:     how many packets have landed and are not given back
+# queued:      how many are to go, of which `sent` have
+# lost:        no more will arrive
+# closing:     `close` was asked for
+pub rec Datagrams {
+    driver:      *net_async.Driver;
+    owner:       ptr;
+    notify:      NotifyFun;
+    bindings:    [STEPS]io_route.Binding;
+    outstanding: [STEPS]bool;
+    scope:       cancel.Scope;
+    scope_live:  bool;
+    socket:      udp.Socket;
+    socket_live: bool;
+    peer:        ip.Endpoint;
+    arrived:     usize;
+    queued:      usize;
+    sent:        usize;
+    lost:        bool;
+    closing:     bool;
+    incoming:    [BATCH]net_types.Packet;
+    outgoing:    [BATCH]net_types.Packet;
+    received:    [BATCH][PACKET_BYTES]u8;
+    sending:     [BATCH][PACKET_BYTES]u8;
+}
+
+fun operation_ok(outcome: cancel.Operation) bool {
+    ret sel outcome.ok;
+}
+
+fun renew_scope(value: *Datagrams) bool {
+    if (value.scope_live) {
+        cancel.dnit(?value.scope);
+        value.scope_live = false;
+    }
+    if (!operation_ok(cancel.make_root(?value.scope, opt[time.Instant].none{}))) { ret false; }
+    value.scope_live = true;
+    ret true;
+}
+
+fun submitted(value: *Datagrams, step: usize, outcome: res[io_runtime.Token, io_error.Error]) bool {
+    if (sel outcome.err) { ret false; }
+    value.outstanding[step] = true;
+    ret true;
+}
+
+fun wildcard(peer: ip.Endpoint) ip.Endpoint {
+    if (peer.addr.is_v6 != 0) {
+        var any: ip.IPv6;
+        ret ip.endpoint_v6(any, 0, 0);
+    }
+    ret ip.endpoint(0, 0, 0, 0, 0);
+}
+
+# open a socket to `peer` and wait for what it sends. it stays where it is made
+# ---
+# value:  the datagrams
+# driver: submits their steps, and outlives them
+# peer:   whom to talk to
+# owner:  what notify is called with
+# notify: called when a step may have landed
+# ret:    false when there is no socket to be had, and then it is closed
+pub fun open(value: *Datagrams, driver: *net_async.Driver, peer: ip.Endpoint, owner: ptr,
+    notify: NotifyFun) bool {
+    value.driver      = driver;
+    value.owner       = owner;
+    value.notify      = notify;
+    value.scope_live  = false;
+    value.socket_live = false;
+    value.peer        = peer;
+    value.arrived     = 0;
+    value.queued      = 0;
+    value.sent        = 0;
+    value.lost        = false;
+    value.closing     = false;
+    var step: usize = 0;
+    for (step < STEPS) {
+        value.bindings[step]    = io_route.make((value)::ptr, settle, step);
+        value.outstanding[step] = false;
+        step                    = step + 1;
+    }
+
+    var options: socket_api.BindOptions = socket_api.bind_options();
+    options.flags.nonblocking = true;
+    options.reuse_address     = false;
+    val bound: res[udp.Socket, io_error.Error] = udp.bind_with(wildcard(peer), options);
+    if (sel bound.err) {
+        value.closing = true;
+        ret false;
+    }
+    value.socket      = bound.ok;
+    value.socket_live = true;
+    socket_api.set_value(value.socket.handle, socket_api.RECEIVE_BUFFER_BYTES, RECEIVE_BUFFER_BYTES);
+    if (renew_scope(value) && receive(value)) { ret true; }
+    close(value);
+    ret false;
+}
+
+# where its packets come from. the address is left open, since the system chooses
+# it by the way each packet goes
+pub fun local(value: *Datagrams) ip.Endpoint {
+    var from:  ip.Endpoint                      = wildcard(value.peer);
+    val asked: res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?value.socket);
+    if (sel asked.ok) { from.port = asked.ok.port; }
+    ret from;
+}
+
+# give back what has landed and ask for more
+# ---
+# ret: false when no more can be had
+pub fun receive(value: *Datagrams) bool {
+    value.arrived = 0;
+    if (value.closing || value.lost) { ret false; }
+    if (value.outstanding[RECEIVE])  { ret true; }
+    var i: usize = 0;
+    for (i < BATCH) {
+        var empty: net_types.Packet;
+        value.incoming[i]          = empty;
+        value.incoming[i].buffer   = ?value.received[i][0];
+        value.incoming[i].capacity = PACKET_BYTES;
+        i                          = i + 1;
+    }
+    ret submitted(value, RECEIVE, net_async.submit_receive_batch(value.driver, ?value.scope,
+        ?value.socket, ?value.incoming[0], BATCH, io_route.context(?value.bindings[RECEIVE])));
+}
+
+# one of the packets that have landed
+# ---
+# index: which, below `arrived`
+# ret:   the packet, or nil for one that is not the peer's
+pub fun packet(value: *Datagrams, index: usize) *net_types.Packet {
+    val landed: *net_types.Packet = ?value.incoming[index];
+    if (landed.truncated || landed.length == 0 || landed.peer.port != value.peer.port
+        || !ip.addr_equal(landed.peer.addr, value.peer.addr)) { ret nil; }
+    ret landed;
+}
+
+# room for the next packet to go, PACKET_BYTES of it, or nil while there is none
+pub fun room(value: *Datagrams) *u8 {
+    if (value.closing || value.outstanding[SEND] || value.queued == BATCH) { ret nil; }
+    ret ?value.sending[value.queued][0];
+}
+
+# the packet written in `room` is to go
+pub fun queue(value: *Datagrams, length: usize) {
+    val packet: *net_types.Packet = ?value.outgoing[value.queued];
+    var empty:  net_types.Packet;
+    @packet         = empty;
+    packet.buffer   = ?value.sending[value.queued][0];
+    packet.capacity = length;
+    packet.length   = length;
+    packet.peer     = value.peer;
+    value.queued    = value.queued + 1;
+}
+
+# send what was queued
+pub fun send(value: *Datagrams) {
+    if (value.closing || value.outstanding[SEND]) { ret; }
+    for (value.sent < value.queued) {
+        if (submitted(value, SEND, net_async.submit_send_batch(value.driver, ?value.scope,
+            ?value.socket, ?value.outgoing[value.sent], value.queued - value.sent,
+            io_route.context(?value.bindings[SEND])))) { ret; }
+        value.sent = value.sent + 1;
+    }
+    value.queued = 0;
+    value.sent   = 0;
+}
+
+# whether packets are on their way out
+pub fun busy(value: *Datagrams) bool {
+    ret value.outstanding[SEND];
+}
+
+# give the socket up. what is under way is cancelled, and `notify` tells of each
+# step that lands until `closed`
+pub fun close(value: *Datagrams) {
+    if (value.closing) { ret; }
+    value.closing = true;
+    if (value.scope_live && (value.outstanding[RECEIVE] || value.outstanding[SEND])) {
+        cancel.cancel(?value.scope);
+    }
+    advance_close(value);
+}
+
+# whether everything was given back
+pub fun closed(value: *Datagrams) bool {
+    ret value.closing && !value.outstanding[RECEIVE] && !value.outstanding[SEND]
+        && !value.outstanding[CLOSE] && !value.socket_live && !value.scope_live;
+}
+
+fun advance_close(value: *Datagrams) {
+    if (!value.closing || value.outstanding[RECEIVE] || value.outstanding[SEND]
+        || value.outstanding[CLOSE]) { ret; }
+
+    # the scope that was cancelled cannot carry the close
+    if (value.socket_live && renew_scope(value)) {
+        value.socket_live = false;
+        if (submitted(value, CLOSE, net_async.submit_datagram_close(value.driver, ?value.scope,
+            ?value.socket, io_route.context(?value.bindings[CLOSE])))) { ret; }
+    }
+    value.socket_live = false;
+    if (value.scope_live) {
+        cancel.dnit(?value.scope);
+        value.scope_live = false;
+    }
+}
+
+fun settle(context: ptr, step: usize, completion: io_runtime.Completion) {
+    val value: *Datagrams = context::*Datagrams;
+    value.outstanding[step] = false;
+    if (step == RECEIVE) {
+        # a system may report that an earlier packet found nobody, which says no
+        # more of the next than silence does
+        val refused: bool = completion.has_error && completion.error.kind == io_error.RESET;
+        if (completion.has_error) { value.lost = !refused; }
+        or                        { value.arrived = completion.items; }
+    }
+    or (step == SEND) {
+        value.sent = value.sent + completion.items;
+        if (completion.has_error || completion.items == 0) { value.sent = value.sent + 1; }
+        send(value);
+        if (value.outstanding[SEND]) { ret; }
+    }
+    advance_close(value);
+    value.notify(value.owner);
+}

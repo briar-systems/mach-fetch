@@ -17,6 +17,8 @@ use system_entropy:   crypto.system.entropy;
 #[testing]
 use fetch.client.origination;
 #[testing]
+use fetch.client.proposal;
+#[testing]
 use pki.cert;
 #[testing]
 use pki.load;
@@ -109,7 +111,7 @@ pub fun trust() *cert.TrustStore {
 # speaks: the protocols it takes, http/2 before http/1.1
 #[testing]
 pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.Stream,
-    speaks: origination.Offer) bool {
+    speaks: proposal.Offer) bool {
     var i: usize = 0;
     for (i < 48) {
         key_bytes[i] = LEAF_KEY[i];

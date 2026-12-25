@@ -17,6 +17,7 @@ use fetch.client.cause;
 use fetch.client.origination;
 #[testing]
 use tls_peer: fetch.client.peer;
+use fetch.client.proposal;
 use pki.cert;
 use std.chrono.time;
 use io_error:  std.io.error;
@@ -170,7 +171,7 @@ pub fun adopt(pipe: *Pipe, stream: tcp.Stream) bool {
 
 # starts to serve TLS on an adopted socket, as the peer of this library's tests
 #[testing]
-pub fun serve(pipe: *Pipe, speaks: origination.Offer) bool {
+pub fun serve(pipe: *Pipe, speaks: proposal.Offer) bool {
     if (!tls_peer.serve(?pipe.tls, pipe.driver, ?pipe.stream, speaks)) { ret false; }
     pipe.secured                      = true;
     pipe.slots[HANDSHAKE].outstanding = true;
@@ -185,7 +186,7 @@ pub fun serve(pipe: *Pipe, speaks: origination.Offer) bool {
 # offer: the protocols offered
 # ret:   cause.NONE, or why it cannot start
 pub fun secure(pipe: *Pipe, name: view.View, trust: *cert.TrustStore,
-    offer: origination.Offer) cause.Cause {
+    offer: proposal.Offer) cause.Cause {
     if (origination.begin(?pipe.tls, pipe.driver, ?pipe.stream, name, trust, offer,
         (pipe)::ptr, tls_landed) != origination.PENDING) {
         if (origination.live() == origination.capacity()) { ret cause.CAPACITY; }
@@ -304,16 +305,6 @@ fun advance_close(pipe: *Pipe) {
     }
 }
 
-fun handshake_cause(failure: tls_error.Error) cause.Cause {
-    if (failure == tls_error.BAD_CERTIFICATE || failure == tls_error.UNKNOWN_CA
-        || failure == tls_error.CERTIFICATE_EXPIRED
-        || failure == tls_error.HOSTNAME_MISMATCH
-        || failure == tls_error.UNSUPPORTED_ALGORITHM) { ret cause.UNTRUSTED; }
-    if (failure == tls_error.RESOURCE_LIMIT)          { ret cause.CAPACITY; }
-    if (failure == tls_error.NO_APPLICATION_PROTOCOL) { ret cause.VERSION; }
-    ret cause.HANDSHAKE;
-}
-
 fun land(pipe: *Pipe, step: Step, outcome: Outcome) {
     pipe.slots[step].outstanding = false;
     pipe.slots[step].landed      = true;
@@ -336,7 +327,7 @@ fun collect(pipe: *Pipe, step: Step) {
 
     # a peer ends TLS with a close of its own. the socket ending without one cuts
     # what was sent short, even a body framed by the close (rfc 9112 section 9.8)
-    if (step == HANDSHAKE && failed)                { result.lost = handshake_cause(reason); }
+    if (step == HANDSHAKE && failed)                { result.lost = proposal.refusal(reason); }
     or (step == WRITE && failed)                    { result.lost = cause.WRITE; }
     or (step == READ && !failed)                    { result.end = result.bytes == 0 || origination.peer_closed(pipe.tls); }
     or (step == READ && reason == tls_error.CLOSED) { result.lost = cause.PROTOCOL; }

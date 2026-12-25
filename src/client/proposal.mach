@@ -1,0 +1,174 @@
+# what the client proposes in a TLS handshake, over TCP and over QUIC alike
+#
+# a proposal is the whole configuration of one mach-tls client: the versions,
+# suites, groups and signatures it takes, the protocols it offers, the name the
+# peer's certificate has to be for and the anchors it is verified against. its
+# configuration points into it, so it stays where it was made for as long as the
+# engine does. it holds a way to secrets, so it sits in records nothing erases.
+
+use crypto.contracts;
+use crypto.secret;
+use system_entropy: crypto.system.entropy;
+use fetch.client.cause;
+use pki.cert;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.view;
+use tls_clock:  tls.clock;
+use tls_config: tls.config;
+use tls_error:  tls.error;
+use tls.tls13;
+
+pub val MAX_SERVER_NAME: usize = 253;
+
+val PEER_FLIGHT_BYTES: usize = 16384;
+val HELLO_BYTES:       usize = 8192;
+val CHAIN_BYTES:       usize = 32768;
+val TICKET_BYTES:      usize = 4096;
+val SUITES:            usize = 3;
+val GROUPS:            usize = 2;
+val SIGNATURES:        usize = 5;
+val PROTOCOLS:         usize = 3;
+
+# the protocols offered to a peer, of which it selects one. they are offered in
+# this order
+# ---
+# h3:     http/3, which only a handshake inside QUIC may offer
+# h2:     http/2
+# http11: http/1.1
+pub rec Offer {
+    h3:     bool;
+    h2:     bool;
+    http11: bool;
+}
+
+# ---
+# configuration: what mach-tls is given, pointing at the rest
+# name:          the name the certificate has to be for, `name_len` bytes
+pub rec Proposal {
+    configuration: tls_config.ClientConfig;
+    entropy:       secret.Entropy;
+    clock:         tls_clock.Source;
+    versions:      [1]u16;
+    suites:        [3]tls13.CipherSuite;
+    groups:        [2]tls13.NamedGroup;
+    signatures:    [tls_config.MAX_SIGNATURE_SCHEMES]tls13.SignatureScheme;
+    protocols:     [3]tls_config.ProtocolName;
+    name:          [MAX_SERVER_NAME]u8;
+    name_len:      usize;
+}
+
+fun limits() tls_config.Limits {
+    var value: tls_config.Limits = tls_config.production_limits();
+    value.max_peer_handshake_bytes = PEER_FLIGHT_BYTES;
+    value.max_client_hello_bytes   = HELLO_BYTES;
+    value.max_client_flight_bytes  = PEER_FLIGHT_BYTES;
+    value.max_server_flight_bytes  = PEER_FLIGHT_BYTES;
+    value.max_chain_bytes          = CHAIN_BYTES;
+    value.max_ticket_bytes         = TICKET_BYTES;
+    ret value;
+}
+
+fun offer_protocols(proposal: *Proposal, offer: Offer) usize {
+    var count: usize = 0;
+    if (offer.h3) {
+        proposal.protocols[count] = tls_config.ProtocolName{data: "h3", len: 2};
+        count                     = count + 1;
+    }
+    if (offer.h2) {
+        proposal.protocols[count] = tls_config.ProtocolName{data: "h2", len: 2};
+        count                     = count + 1;
+    }
+    if (offer.http11) {
+        proposal.protocols[count] = tls_config.ProtocolName{data: "http/1.1", len: 8};
+        count                     = count + 1;
+    }
+    ret count;
+}
+
+# fill a proposal in
+# ---
+# proposal: the proposal, which stays where it is from here on
+# name:     the name the peer's certificate has to be for
+# trust:    the anchors it is verified against, which outlive the engine
+# offer:    the protocols offered
+# ret:      false when there is no such name or nothing to verify against
+pub fun make(proposal: *Proposal, name: view.View, trust: *cert.TrustStore, offer: Offer) bool {
+    if (trust == nil || trust.len == 0 || name.data == nil || name.len == 0
+        || name.len > MAX_SERVER_NAME) { ret false; }
+    var i: usize = 0;
+    for (i < name.len) {
+        proposal.name[i] = name.data[i];
+        i                = i + 1;
+    }
+    proposal.name_len      = name.len;
+    proposal.versions[0]   = tls13.VERSION;
+    proposal.suites[0]     = tls13.AES_128_GCM_SHA256;
+    proposal.suites[1]     = tls13.AES_256_GCM_SHA384;
+    proposal.suites[2]     = tls13.CHACHA20_POLY1305_SHA256;
+    proposal.groups[0]     = tls13.X25519;
+    proposal.groups[1]     = tls13.SECP256R1;
+    proposal.signatures[0] = tls13.ED25519;
+    proposal.signatures[1] = tls13.ECDSA_SECP256R1_SHA256;
+    proposal.signatures[2] = tls13.ECDSA_SECP384R1_SHA384;
+    proposal.signatures[3] = tls13.RSA_PSS_RSAE_SHA256;
+    proposal.signatures[4] = tls13.RSA_PSS_RSAE_SHA384;
+    proposal.entropy       = system_entropy.make();
+    proposal.clock         = tls_clock.system();
+
+    var value: tls_config.ClientConfig;
+    value.server_name          = contracts.Bytes{data: ?proposal.name[0], len: proposal.name_len};
+    value.alpn                 = ?proposal.protocols[0];
+    value.alpn_len             = offer_protocols(proposal, offer);
+    value.trust                = trust;
+    value.versions             = ?proposal.versions[0];
+    value.version_len          = 1;
+    value.suites               = ?proposal.suites[0];
+    value.suite_len            = SUITES;
+    value.groups               = ?proposal.groups[0];
+    value.group_len            = GROUPS;
+    value.signatures           = ?proposal.signatures[0];
+    value.signature_len        = SIGNATURES;
+    value.client_identity      = nil;
+    value.entropy              = ?proposal.entropy;
+    value.entropy_context_size = 0;
+    value.clock                = ?proposal.clock;
+    value.sessions             = nil;
+    value.limits               = limits();
+    proposal.configuration     = value;
+    ret true;
+}
+
+# why a handshake that failed did
+pub fun refusal(failure: tls_error.Error) cause.Cause {
+    if (failure == tls_error.BAD_CERTIFICATE || failure == tls_error.UNKNOWN_CA
+        || failure == tls_error.CERTIFICATE_EXPIRED
+        || failure == tls_error.HOSTNAME_MISMATCH
+        || failure == tls_error.UNSUPPORTED_ALGORITHM) { ret cause.UNTRUSTED; }
+    if (failure == tls_error.RESOURCE_LIMIT)          { ret cause.CAPACITY; }
+    if (failure == tls_error.NO_APPLICATION_PROTOCOL) { ret cause.VERSION; }
+    ret cause.HANDSHAKE;
+}
+
+test make__offers_what_a_peer_may_have {
+    var anchor: cert.Certificate;
+    var trust:  cert.TrustStore = cert.TrustStore{anchors: ?anchor, len: 1};
+    var value:  Proposal;
+    if (make(?value, view.view("", 0), ?trust, Offer{h2: true})
+        || make(?value, view.view("a.example", 9), nil, Offer{h2: true})) { ret 1; }
+    if (!make(?value, view.view("a.example", 9), ?trust, Offer{h2: true, http11: true})) { ret 2; }
+    val made: tls_config.ClientConfig = value.configuration;
+    if (made.signatures != ?value.signatures[0] || made.signature_len != SIGNATURES
+        || SIGNATURES > tls_config.MAX_SIGNATURE_SCHEMES) { ret 3; }
+    if (made.signatures[0] != tls13.ED25519
+        || made.signatures[1] != tls13.ECDSA_SECP256R1_SHA256
+        || made.signatures[2] != tls13.ECDSA_SECP384R1_SHA384
+        || made.signatures[3] != tls13.RSA_PSS_RSAE_SHA256
+        || made.signatures[4] != tls13.RSA_PSS_RSAE_SHA384) { ret 4; }
+    if (made.group_len != 2 || made.groups[0] != tls13.X25519
+        || made.groups[1] != tls13.SECP256R1) { ret 5; }
+    if (made.client_identity != nil || made.alpn_len != 2 || made.alpn[0].len != 2) { ret 6; }
+    ret 0;
+}

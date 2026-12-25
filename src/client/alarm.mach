@@ -1,0 +1,132 @@
+# a time something wants to be told of
+#
+# an alarm is one timer on the runtime, and lands as a step of a pipe does. it is
+# set again after each time its owner moves, mostly to about the same time, so
+# only one that has come nearer replaces the timer under way. a later one lets it
+# fire: the owner is told too soon once, finds nothing due and sets it again.
+
+#[testing]
+use fetch.clock;
+#[testing]
+use A: std.allocator;
+#[testing]
+use std.allocator.page;
+use std.chrono.time;
+use io_error:   std.io.error;
+use io_route:   std.io.route;
+use io_runtime: std.io.runtime;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+#[testing]
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+# called when the time may have come
+pub def NotifyFun: fun(ptr);
+
+# ---
+# runtime:  keeps the timer
+# owner:    what `notify` is called with
+# notify:   tells the owner
+# at:       when the timer under way fires
+# armed:    there is one, and it has not landed
+# replaced: it was cancelled for one that comes sooner
+pub rec Alarm {
+    runtime:  *io_runtime.Runtime;
+    owner:    ptr;
+    notify:   NotifyFun;
+    binding:  io_route.Binding;
+    token:    io_runtime.Token;
+    at:       time.Instant;
+    armed:    bool;
+    replaced: bool;
+}
+
+# an alarm that is not set. it stays where it is made, since its timer lands there
+pub fun make(alarm: *Alarm, runtime: *io_runtime.Runtime, owner: ptr, notify: NotifyFun) {
+    alarm.runtime  = runtime;
+    alarm.owner    = owner;
+    alarm.notify   = notify;
+    alarm.binding  = io_route.make((alarm)::ptr, settle, 0);
+    alarm.armed    = false;
+    alarm.replaced = false;
+}
+
+# tell the owner at `at`, or before it
+# ---
+# ret: false when there is no timer to be had
+pub fun set(alarm: *Alarm, at: time.Instant) bool {
+    if (alarm.armed) {
+        # the cancelled timer lands at once, and its owner sets the nearer one
+        if (!alarm.replaced && time.instant_before(at, alarm.at)) {
+            alarm.replaced = true;
+            io_runtime.cancel_timer(alarm.runtime, alarm.token);
+        }
+        ret true;
+    }
+    val submitted: res[io_runtime.Token, io_error.Error] = io_runtime.submit_timer(
+        alarm.runtime, at, io_route.context(?alarm.binding));
+    if (sel submitted.err) { ret false; }
+    alarm.token    = submitted.ok;
+    alarm.at       = at;
+    alarm.armed    = true;
+    alarm.replaced = false;
+    ret true;
+}
+
+# take a timer under way back. it still lands
+pub fun stop(alarm: *Alarm) {
+    if (!alarm.armed || alarm.replaced) { ret; }
+    alarm.replaced = true;
+    io_runtime.cancel_timer(alarm.runtime, alarm.token);
+}
+
+# whether no timer is under way, so the alarm may go
+pub fun quiet(alarm: *Alarm) bool {
+    ret !alarm.armed;
+}
+
+fun settle(context: ptr, slot: usize, completion: io_runtime.Completion) {
+    val alarm: *Alarm = context::*Alarm;
+    alarm.armed = false;
+    alarm.notify(alarm.owner);
+}
+
+#[testing]
+var told: usize;
+
+#[testing]
+fun count_told(owner: ptr) {
+    told = told + 1;
+}
+
+test set__a_nearer_time_replaces_a_later_one {
+    var pages:   A.Allocator;
+    var runtime: io_runtime.Runtime;
+    var alarm:   Alarm;
+    page.make(?pages);
+    val made: err[io_error.Error] = io_runtime.init(?runtime, ?pages, 8);
+    if (sel made.err) { ret 1; }
+    make(?alarm, ?runtime, nil, count_told);
+
+    # an hour is replaced by a moment, which the owner asks for again once told
+    val now: time.Instant = clock.instant();
+    if (!set(?alarm, clock.after(now, 3600000000000)) || quiet(?alarm)) { ret 2; }
+    val soon: time.Instant = clock.after(now, 5000000);
+    set(?alarm, soon);
+    io_route.pump(?runtime, 1000);
+    if (told != 1 || !quiet(?alarm)) { ret 3; }
+    set(?alarm, soon);
+    set(?alarm, clock.after(now, 3600000000000));
+    if (time.instant_before(soon, alarm.at)) { ret 4; }
+    io_route.pump(?runtime, 1000);
+    if (told != 2 || time.instant_before(clock.instant(), soon)) { ret 5; }
+
+    set(?alarm, clock.after(now, 3600000000000));
+    stop(?alarm);
+    io_route.pump(?runtime, 1000);
+    if (told != 3 || !quiet(?alarm)) { ret 6; }
+    ret 0;
+}

@@ -1,0 +1,276 @@
+# one QUIC connection to a peer, as its client
+#
+# mach-quic's engine is the protocol. this is everything it needs around it: the
+# TLS client inside it, the ids and limits it begins with, and the order its
+# parts are given back in. it moves no packets and keeps no time. whoever has the
+# connection hands it what arrived, sends what it generates and comes back when
+# it asks to be.
+#
+# it holds the connection's keys, so it sits in records nothing erases, and it
+# stays where it was begun.
+
+use crypto.contracts;
+use fetch.client.cause;
+use fetch.client.proposal;
+use fetch.memory;
+use pki.cert;
+use quic.connection.assembly;
+use quic_supply: quic.storage.source;
+use qt:          quic.transport;
+use quic.transport.binding;
+use quic.transport_parameters;
+use std.chrono.duration;
+use std.chrono.time;
+use std.memory.buffers;
+use std.memory.secret;
+use net_types: std.net.async.types;
+use std.net.ip;
+use std.sync.cancel;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.view;
+use tls_client: tls.client;
+use tls_error:  tls.error;
+
+# the ids it goes by, its own and the one its peer is first called
+val ID_BYTES:        usize = 8;
+val PARAMETER_BYTES: usize = 512;
+
+# a kept connection is the client's to end, so the idle timeout only has to
+# outlast the time one is kept
+val IDLE_TIMEOUT:  duration.Duration = 60 * duration.SECOND;
+val DRAIN_TIMEOUT: duration.Duration = 1 * duration.SECOND;
+
+# what a connection may use
+# ---
+# requests:      how many it opens at once
+# stream_window: how much of one stream may arrive before it is read
+# window:        how much of them all
+# send_window:   how much it keeps sent and not acknowledged
+pub rec Limits {
+    requests:      usize;
+    stream_window: usize;
+    window:        usize;
+    send_window:   usize;
+}
+
+pub def State: u8;
+pub val OPENING: State = 1;
+pub val OPEN:    State = 2;
+# it carries nothing more
+pub val ENDED: State = 3;
+
+# ---
+# engine: the protocol
+# storage, scratch, secret_scratch: what it is lent
+# tls:      the TLS client inside it
+# proposal: what that was made of
+# scope:    the engine's operations, while scope_live
+# begun:    the engine was started, and is to be finished
+# now:      the time of whatever is under way, for a close the streams' user asks for
+pub rec Quic {
+    engine:         assembly.Connection;
+    storage:        assembly.Storage;
+    scratch:        assembly.Scratch;
+    secret_scratch: assembly.SecretScratch;
+    tls:            tls_client.Handshake;
+    proposal:       proposal.Proposal;
+    parameters:     [PARAMETER_BYTES]u8;
+    local_id:       [ID_BYTES]u8;
+    peer_id:        [ID_BYTES]u8;
+    scope:          cancel.Scope;
+    scope_live:     bool;
+    tls_live:       bool;
+    begun:          bool;
+    now:            time.Instant;
+}
+
+fun operation_ok(outcome: cancel.Operation) bool {
+    ret sel outcome.ok;
+}
+
+fun fill_id(output: *u8) bool {
+    var bytes: [ID_BYTES]^u8;
+    if (os.random_fill_secret(?bytes[0], ID_BYTES) < 0) { ret false; }
+    var i: usize = 0;
+    # an id is random so that nobody else can guess it, and then sent in the clear
+    for (i < ID_BYTES) {
+        output[i] = bytes[i]:>u8;
+        i         = i + 1;
+    }
+    ret true;
+}
+
+fun configure(quic: *Quic, local: ip.Endpoint, peer: ip.Endpoint, limits: Limits,
+    budgets: *memory.Budgets) assembly.Config {
+    var config: assembly.Config = assembly.default_config(1, local, peer);
+    config.local_source                = ?quic.local_id[0];
+    config.local_source_length         = ID_BYTES;
+    config.peer_destination            = ?quic.peer_id[0];
+    config.peer_destination_length     = ID_BYTES;
+    config.original_destination        = ?quic.peer_id[0];
+    config.original_destination_length = ID_BYTES;
+    config.server_name                 = ?quic.proposal.name[0];
+    config.server_name_length          = quic.proposal.name_len;
+    config.alpn                        = "h3";
+    config.alpn_length                 = 2;
+    config.max_idle_timeout            = IDLE_TIMEOUT;
+    config.drain_timeout               = DRAIN_TIMEOUT;
+    config.stream_capacity             = limits.requests + 2 * assembly.H3_CRITICAL_STREAMS_PER_PEER;
+    config.peer_bidirectional_streams  = 0;
+    config.receive_max_data            = limits.window::u64;
+    config.receive_stream_data         = limits.stream_window::u64;
+    config.send_max_data               = limits.send_window::u64;
+    config.entropy_context_size        = quic.proposal.configuration.entropy_context_size;
+    config.chunk_reserve               = 0;
+    config.extra_budgets               = ?budgets.lanes[quic_supply.LANES::usize];
+    config.extra_lanes                 = memory.LANES::usize - quic_supply.LANES::usize;
+    ret config;
+}
+
+# add what a connection with these limits may borrow to the lanes that are QUIC's
+pub fun fund(budgets: *memory.Budgets, limits: Limits) {
+    var nowhere: ip.Endpoint;
+    var config:  assembly.Config = assembly.default_config(1, nowhere, nowhere);
+    config.stream_capacity                    = limits.requests + 2 * assembly.H3_CRITICAL_STREAMS_PER_PEER;
+    config.receive_max_data                   = limits.window::u64;
+    config.receive_stream_data                = limits.stream_window::u64;
+    config.send_max_data                      = limits.send_window::u64;
+    budgets.lanes[memory.LANE_SEND::usize]    = assembly.send_budget(?config);
+    budgets.lanes[memory.LANE_RECEIVE::usize] = assembly.receive_budget(?config);
+    budgets.lanes[memory.LANE_TLS::usize]     = config.tls_budget;
+}
+
+# begin a connection, whose first packet is then there to generate
+# ---
+# quic:     the connection, zeroed or finished
+# name:     the name the peer's certificate has to be for
+# trust:    the anchors it is verified against
+# local:    where its packets come from
+# peer:     where they go
+# limits:   what it may use
+# borrower: lends it memory, and the lanes after QUIC's to whoever has it
+# now:      the time
+# ret:      cause.NONE, or why it cannot begin. it is finished then too
+pub fun begin(quic: *Quic, name: view.View, trust: *cert.TrustStore, local: ip.Endpoint,
+    peer: ip.Endpoint, limits: Limits, borrower: *memory.Borrower, now: time.Instant) cause.Cause {
+    if (!proposal.make(?quic.proposal, name, trust, proposal.Offer{h3: true})) { ret cause.HANDSHAKE; }
+    if (!fill_id(?quic.local_id[0]) || !fill_id(?quic.peer_id[0]))             { ret cause.CAPACITY; }
+    var config:  assembly.Config                   = configure(quic, local, peer, limits, ?borrower.budgets);
+    val encoded: transport_parameters.EncodeResult = assembly.encode_parameters(?config,
+        qt.CLIENT, ?quic.parameters[0], PARAMETER_BYTES);
+    if (!encoded.ok) { ret cause.HANDSHAKE; }
+
+    if (!operation_ok(cancel.make_root(?quic.scope, opt[time.Instant].none{}))) { ret cause.CAPACITY; }
+    quic.scope_live = true;
+    quic.tls_live   = tls_client.init(?quic.tls, ?quic.proposal.configuration,
+        assembly.tls_lease(?quic.engine),
+        tls_client.ExtraExtension{kind: tls_client.QUIC_TRANSPORT_PARAMETERS,
+        data: contracts.Bytes{data: ?quic.parameters[0], len: encoded.count}},
+        tls_client.QUIC_TRANSPORT_PARAMETERS);
+    if (quic.tls_live) {
+        val started: assembly.InitResult = assembly.init_client(?quic.engine, ?config,
+            ?quic.storage, ?quic.scratch, ?quic.secret_scratch,
+            memory.borrowed_source(borrower), memory.borrowed_secret_source(borrower),
+            ?quic.tls, ?quic.scope, now);
+        quic.begun = started.ok;
+    }
+    if (!quic.begun) {
+        finish(quic);
+        ret cause.CAPACITY;
+    }
+    ret cause.NONE;
+}
+
+pub fun state(quic: *Quic) State {
+    if (!quic.begun) { ret ENDED; }
+    val now: qt.ConnectionState = qt.snapshot[binding.Binding](?quic.engine.driver).state;
+    if (now == qt.HANDSHAKING) { ret OPENING; }
+    if (now == qt.ACTIVE)      { ret OPEN; }
+    ret ENDED;
+}
+
+# how TLS failed, or tls_error.OK
+pub fun alert(quic: *Quic) tls_error.Error {
+    ret quic.engine.handshake.tls_error::tls_error.Error;
+}
+
+# take a packet from the peer
+pub fun receive(quic: *Quic, packet: *net_types.Packet, local: ip.Endpoint, now: time.Instant) {
+    var datagram: qt.Datagram;
+    datagram.local       = local;
+    datagram.peer        = packet.peer;
+    datagram.data        = packet.buffer;
+    datagram.length      = packet.length;
+    datagram.received_at = now;
+    qt.receive_datagram[binding.Binding](?quic.engine.driver, ?datagram);
+}
+
+# the next packet to go, which counts as sent once it is written
+# ---
+# buffer:   where it goes
+# capacity: how much that holds
+# ret:      its length, or zero when there is none now
+pub fun generate(quic: *Quic, buffer: *u8, capacity: usize, now: time.Instant) usize {
+    val made: qt.Generated = qt.generate[binding.Binding](?quic.engine.driver, ?quic.scope,
+        buffer, capacity, now);
+    if (made.status != qt.STATUS_OK) { ret 0; }
+    ret made.count;
+}
+
+# tell the engine of the time, once what it waits for has come
+# ---
+# ret: whether it had
+pub fun expire(quic: *Quic, now: time.Instant) bool {
+    val due: qt.Timer = qt.timer[binding.Binding](?quic.engine.driver);
+    if (!due.armed || time.instant_before(now, due.deadline)) { ret false; }
+    ret qt.on_timeout[binding.Binding](?quic.engine.driver, due, now).status == qt.STATUS_OK;
+}
+
+# when the engine next wants to be told of the time
+# ---
+# ret: false when it waits for nothing
+pub fun deadline(quic: *Quic, at: *time.Instant) bool {
+    val due: qt.Timer = qt.timer[binding.Binding](?quic.engine.driver);
+    if (!due.armed) { ret false; }
+    @at = due.deadline;
+    ret true;
+}
+
+# memory it was refused may be had now
+pub fun fund_again(quic: *Quic) {
+    qt.storage_ready[binding.Binding](?quic.engine.driver);
+}
+
+# end the connection. the packet that tells the peer is then there to generate
+pub fun close(quic: *Quic, code: u64, now: time.Instant) {
+    qt.begin_close[binding.Binding](?quic.engine.driver, code, nil, 0, now);
+}
+
+# give everything back, whatever the peer has yet to hear
+# ---
+# ret: false while something of it is still held. it is asked again then
+pub fun finish(quic: *Quic) bool {
+    if (quic.begun) {
+        if (!quic.engine.released) {
+            qt.cancel_connection[binding.Binding](?quic.engine.driver);
+            val finished: qt.Status = qt.finish_close[binding.Binding](?quic.engine.driver).status;
+            if (finished != qt.STATUS_OK && finished != qt.STATUS_ERROR) { ret false; }
+            if (!assembly.release_closed(?quic.engine))                  { ret false; }
+        }
+        quic.begun = false;
+    }
+    if (quic.tls_live) {
+        tls_client.destroy(?quic.tls);
+        quic.tls_live = false;
+    }
+    if (quic.scope_live) {
+        if (!operation_ok(cancel.dnit(?quic.scope))) { ret false; }
+        quic.scope_live = false;
+    }
+    ret true;
+}

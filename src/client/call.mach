@@ -214,6 +214,16 @@ pub fun hold(call: *Call, was_new: bool) {
     }
 }
 
+# the request has left. a response may have begun before it had, and a streamed
+# one then waits for its caller
+pub fun sent_all(call: *Call) {
+    if (call.streamed && headed(call)) {
+        call.state = HELD;
+        ret;
+    }
+    call.state = READING;
+}
+
 # take a response's head from the fields a stream decoded, which are copied so
 # that they outlive the stream
 # ---

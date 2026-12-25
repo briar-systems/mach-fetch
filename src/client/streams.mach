@@ -1,0 +1,117 @@
+# the streams of a QUIC connection, as mach-http's HTTP/3 engine uses them
+#
+# neither library knows the other. this gives each call the engine makes to
+# mach-quic's driver, and turns its answers into the engine's terms.
+
+use fetch.client.quic;
+use h3: http.h3.connection;
+use qt: quic.transport;
+use quic.transport.binding;
+use std.types.size.usize;
+
+fun status(value: qt.Status) h3.TransportStatus {
+    if (value == qt.STATUS_OK)        { ret h3.TRANSPORT_OK; }
+    if (value == qt.STATUS_EMPTY)     { ret h3.TRANSPORT_EMPTY; }
+    if (value == qt.STATUS_BLOCKED)   { ret h3.TRANSPORT_BLOCKED; }
+    if (value == qt.STATUS_STALE)     { ret h3.TRANSPORT_STALE; }
+    if (value == qt.STATUS_CANCELLED) { ret h3.TRANSPORT_CANCELLED; }
+    if (value == qt.STATUS_CLOSED)    { ret h3.TRANSPORT_CLOSED; }
+    ret h3.TRANSPORT_ERROR;
+}
+
+fun inward(value: h3.StreamHandle) qt.Stream {
+    ret qt.Stream{source: value.source, index: value.index, generation: value.generation,
+        id: value.id};
+}
+
+fun outward(value: qt.Stream) h3.StreamHandle {
+    ret h3.StreamHandle{source: value.source, index: value.index,
+        generation: value.generation, id: value.id};
+}
+
+fun operation(value: qt.OperationResult) h3.TransportOperation {
+    ret h3.TransportOperation{status: status(value.status), error: value.error::u64};
+}
+
+fun opening(value: qt.OpenResult) h3.TransportOpen {
+    ret h3.TransportOpen{status: status(value.status), stream: outward(value.stream),
+        stream_limit_blocked: value.stream_limit_blocked,
+        storage_blocked:      value.storage_blocked, error: value.error::u64};
+}
+
+fun ready(under: *quic.Quic) h3.TransportReady {
+    val news:  qt.ReadyStream = qt.ready_stream[binding.Binding](?under.engine.driver);
+    var value: h3.TransportReady;
+    value.status = status(news.status);
+    if (news.status != qt.STATUS_OK) { ret value; }
+    value.handle   = outward(news.stream);
+    value.readable = news.readable;
+    value.writable = news.writable;
+    value.reset    = news.reset;
+    ret value;
+}
+
+fun open(under: *quic.Quic, direction: u8) h3.TransportOpen {
+    var wanted: qt.Direction = qt.BIDIRECTIONAL;
+    if (direction == h3.UNIDIRECTIONAL) { wanted = qt.UNIDIRECTIONAL; }
+    ret opening(qt.open_stream[binding.Binding](?under.engine.driver, wanted));
+}
+
+fun accept(under: *quic.Quic) h3.TransportOpen {
+    ret opening(qt.accept_stream[binding.Binding](?under.engine.driver));
+}
+
+fun read(under: *quic.Quic, stream: h3.StreamHandle, output: *u8, capacity: usize) h3.TransportRead {
+    val got: qt.ReadResult = qt.read_stream[binding.Binding](?under.engine.driver, inward(stream),
+        output, capacity);
+    ret h3.TransportRead{status: status(got.status), count: got.count,
+        final_size: got.final_size, application_error: got.application_error,
+        fin:        got.fin, error: got.error::u64};
+}
+
+fun credit(under: *quic.Quic, stream: h3.StreamHandle, count: usize) h3.TransportOperation {
+    ret operation(qt.credit_stream[binding.Binding](?under.engine.driver, inward(stream), count::u64));
+}
+
+# QUIC says whether the whole write was taken, and the engine asks whether any of
+# it was
+fun write(under: *quic.Quic, stream: h3.StreamHandle, input: *u8, length: usize) h3.TransportWrite {
+    val put: qt.WriteResult = qt.write_stream[binding.Binding](?under.engine.driver, inward(stream),
+        input, length);
+    var answer: h3.TransportStatus = status(put.status);
+    if (put.status == qt.STATUS_BLOCKED && put.count != 0) { answer = h3.TRANSPORT_OK; }
+    ret h3.TransportWrite{status: answer, count: put.count,
+        connection_blocked: put.connection_blocked, stream_blocked: put.stream_blocked,
+        storage_blocked:    put.storage_blocked, error: put.error::u64};
+}
+
+fun finish(under: *quic.Quic, stream: h3.StreamHandle) h3.TransportOperation {
+    ret operation(qt.finish_stream[binding.Binding](?under.engine.driver, inward(stream)));
+}
+
+fun cancel_send(under: *quic.Quic, stream: h3.StreamHandle, code: u64) h3.TransportOperation {
+    ret operation(qt.cancel_stream_send[binding.Binding](?under.engine.driver, inward(stream), code));
+}
+
+fun cancel_receive(under: *quic.Quic, stream: h3.StreamHandle, code: u64) h3.TransportOperation {
+    ret operation(qt.cancel_stream_receive[binding.Binding](?under.engine.driver, inward(stream), code));
+}
+
+fun release(under: *quic.Quic, stream: h3.StreamHandle) h3.TransportOperation {
+    ret operation(qt.release_stream[binding.Binding](?under.engine.driver, inward(stream)));
+}
+
+# a connection already at its end needs no closing, which the engine has to hear to
+# let go of the streams it still waits for
+fun close(under: *quic.Quic, code: u64) h3.TransportOperation {
+    if (quic.state(under) == quic.ENDED) { ret h3.TransportOperation{status: h3.TRANSPORT_CLOSED}; }
+    ret operation(qt.begin_close[binding.Binding](?under.engine.driver, code, nil, 0, under.now));
+}
+
+# the engine's way to a connection's streams, for as long as the connection stays
+# where it is
+pub fun over(under: *quic.Quic) h3.Transport[quic.Quic] {
+    ret h3.Transport[quic.Quic]{context: under, open: open, accept: accept, ready: ready,
+        read:           read, credit: credit, write: write, finish: finish, cancel_send: cancel_send,
+        cancel_receive: cancel_receive, release: release, close: close};
+}

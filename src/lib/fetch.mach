@@ -1,9 +1,11 @@
-# fetch: an HTTP client over TCP and TLS, built from mach-http and mach-tls
+# fetch: an HTTP client over TCP, TLS and QUIC, built from mach-http, mach-tls and
+# mach-quic
 #
 # fetch.client holds the client: a Loop for a thread that drives nothing else,
 # an Exchange per request, and fetch to run one request to its end. under it, a
 # call is one request on its way, a connection carries calls to one origin over
-# whichever version it speaks, h1 and h2 are how, and a pipe is the socket.
+# whichever version it speaks, h1, h2 and h3 are how, and a pipe or datagrams are
+# the socket.
 
 # the process entry the library's tests start from, left out of the library itself
 #[testing]

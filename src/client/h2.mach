@@ -19,6 +19,8 @@ use fetch.client.origination;
 #[testing]
 use tls_peer: fetch.client.peer;
 use fetch.client.pipe;
+#[testing]
+use fetch.client.proposal;
 use fetch.client.wire;
 use fetch.clock;
 use fetch.memory;
@@ -366,7 +368,7 @@ fun send(session: *Session, now: time.Instant) {
         }
         value.sent = value.sent + offer.consumed;
         call.progress(value, now);
-        if (offer.status == engine_h2.OFFER_DONE) { sent_all(session, value); }
+        if (offer.status == engine_h2.OFFER_DONE) { call.sent_all(value); }
     }
 }
 
@@ -391,18 +393,8 @@ fun send_head(session: *Session, value: *call.Call, now: time.Instant) {
 
     value.sent = 1;
     call.progress(value, now);
-    if (bare) { sent_all(session, value); }
+    if (bare) { call.sent_all(value); }
     or        { engine_h2.set_writable(?session.engine, value.stream::u32, true, now); }
-}
-
-# the request has left. a response may have begun before it had, and a streamed
-# one then waits for its caller
-fun sent_all(session: *Session, value: *call.Call) {
-    if (value.streamed && call.headed(value)) {
-        value.state = call.HELD;
-        ret;
-    }
-    value.state = call.READING;
 }
 
 # let a call's stream go, telling the peer when it is not done with it
@@ -598,7 +590,7 @@ fun take_reset(session: *Session, value: *call.Call, event: engine_h2.Event) {
     # a peer that has answered in full may refuse the rest of the request
     # (rfc 9113 section 8.1)
     if (value.ended) {
-        if (value.state == call.WRITING) { sent_all(session, value); }
+        if (value.state == call.WRITING) { call.sent_all(value); }
         deliver(session, value);
         ret;
     }
@@ -709,7 +701,7 @@ pub fun peer_make(peer: *Peer, driver: *net_async.Driver, stream: tcp.Stream, mo
     if (!pipe.adopt(?peer.line, stream)) { ret false; }
     peer.session = nil;
     peer.most    = most;
-    if (secure) { ret pipe.serve(?peer.line, origination.Offer{h2: true}); }
+    if (secure) { ret pipe.serve(?peer.line, proposal.Offer{h2: true}); }
     ret peer_open(peer);
 }
 
