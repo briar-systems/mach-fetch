@@ -246,7 +246,7 @@ fun tunnelled(over: str, secured: bool, speaks: proposal.Offer) i32 {
     var relay: Relay;
     var asker: script.Asker;
     if (!script.open(?asker)) { ret 1; }
-    client.client(?asker.loop).shared.addresses = client.Addresses{ctx: nil, resolve: nearby};
+    client.set_addresses(client.client(?asker.loop), client.Addresses{ctx: nil, resolve: nearby});
     val listening: res[tcp.Listener, io_error.Error] = tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
     if (sel listening.err) { ret 2; }
     relay.listener = listening.ok;

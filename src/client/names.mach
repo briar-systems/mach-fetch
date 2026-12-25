@@ -278,14 +278,19 @@ fun settle(context: ptr, index: usize, completion: io_runtime.Completion) {
     wake.wake(?names.plane);
 }
 
-# stops taking lookups and releases the resolver and its thread. PENDING while
-# a lookup is still out: its completion lands on the runtime, which the caller
+# stops taking lookups, cancels those still out, and releases the resolver and its
+# thread. PENDING until the last of them has landed on the runtime, which the caller
 # keeps delivering, and `close` is asked again.
 pub fun close(names: *Names) Status {
     if (names == nil || !names.live) { ret OK; }
     if (!names.closing) {
         names.closing = true;
         resolve.close(?names.resolver);
+        var each: usize = 0;
+        for (each < MAX_ENTRIES) {
+            if (names.entries[each].outstanding) { cancel.cancel(?names.entries[each].scope); }
+            each = each + 1;
+        }
     }
     var i: usize = 0;
     for (i < MAX_ENTRIES) {

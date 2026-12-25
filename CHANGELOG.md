@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
 ### Added
 
 - HTTP/2. An `https` origin that offers it is spoken to over it, and exchanges that run at once share a connection up to the peer's limit. A caller does nothing differently. `Response.version` says which version carried a response, `Request.version` asks for one only, and `CAUSE_VERSION` is an origin that does not speak it. #17
@@ -10,6 +12,7 @@
 - Redirects are followed when a request asks for it, up to a limit. `Request.redirects` is the policy, `fetch.client.redirect.up_to` makes one, `Response.url` says which url answered, and `CAUSE_REDIRECT` is a redirect that was not followed. #19
 - A request is sent again when its origin cannot be reached, loses the connection or is too busy, when it asks for it. `Request.retries` is the policy and `fetch.client.retry.up_to` makes one. The wait doubles, keeps to `retry-after`, and shows as the stage `WAITING`. #19
 - Requests go through a proxy when the client is given one with `client.set_proxies`. `fetch.client.proxy` describes them, by hand or `from_environment`. An `https` origin is reached through a tunnel and an `http` one by handing the request over, the proxy itself may be spoken to over TLS, and `CAUSE_PROXY` with `client.proxy_status` is one that refused. #20
+- `client.set_addresses` gives a client that was made before its runtime the names that resolve on it.
 - `fetch.client.url` splits urls and resolves references.
 - A request that the peer says it did not process is sent again on another connection, whatever its method.
 - A request body may be longer than the request buffer, and is sent from where the caller has it.
@@ -20,6 +23,7 @@
 - **Breaking:** `client.MAX_CONNECTIONS` is gone. A client opens as many connections as its exchanges need, and keeps up to `MAX_KEPT` of them.
 - **Breaking:** `client.ResolveFun` gives a list of endpoints, `fetch.client.endpoints.List`, as `names.resolve_host` does.
 - **Breaking:** `fetch.client.wire.split_url` and `Target` are `fetch.client.url.split` and `Target`, and `wire` takes a request as one `Message`.
+- **Breaking:** `client.resolve_now` is gone. It held up its thread for one IPv4 address, which a program then kept for as long as it ran. A client with `system_addresses` asks when it connects.
 - `proxy-authorization` is the client's to write, and a request that carries it is refused.
 - A connection that ends before any of a response fails with `CAUSE_READ`, where it was `CAUSE_PROTOCOL`.
 - An exchange past its deadline fails with `CAUSE_TIMEOUT` at once, where it waited for its cancelled read to land.
@@ -29,6 +33,7 @@
 
 - An `https` origin that does not use ALPN, as many do not, is spoken to over HTTP/1.1. It could not be reached, since mach-tls refused it (briar-systems/mach-tls#188).
 - An origin that refuses the one version a request asks for fails it with `CAUSE_VERSION`, where the refusal came as a TLS alert and was `CAUSE_HANDSHAKE`.
+- `client.close_loop` cancels a name lookup under way, where it waited for the system to give up on it.
 - A url with an IPv6 address, such as `http://[::1]:8080/`, is reached. A target's host is the address without its brackets. #34
 
 ## [0.4.1] - 2026-12-25

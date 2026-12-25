@@ -56,7 +56,7 @@ fun answer(context: ptr, host: view.View, port: u16, output: *endpoints.List) cl
 #[testing]
 fun open(server: *script.Server, asker: *script.Asker) bool {
     if (!script.listen(server) || !script.open(asker)) { ret 0::bool; }
-    client.client(?asker.loop).shared.addresses = client.Addresses{ctx: nil, resolve: answer};
+    client.set_addresses(client.client(?asker.loop), client.Addresses{ctx: nil, resolve: answer});
     ret true;
 }
 
