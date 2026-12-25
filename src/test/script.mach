@@ -194,6 +194,15 @@ fun says_close(reply: str) bool {
     ret false;
 }
 
+# a place no connection reaches, which every system says at once. a port nobody listens
+# on takes Windows two seconds, and macOS has no address of 127.0.0.0/8 but the first
+# ---
+# last: the last byte of the address, to tell two apart
+#[testing]
+pub fun nowhere(last: u8) ip.Endpoint {
+    ret ip.endpoint(127, 0, 0, last, 0);
+}
+
 # a client with one exchange
 #[testing]
 pub rec Asker {
