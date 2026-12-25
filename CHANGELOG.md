@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+### Changed
+
+- **Breaking.** Needs mach-http 0.33. Nothing of the client's own changes.
+
+### Fixed
+
+- The answer to a `HEAD` over HTTP/2 that states a length and ends with an empty DATA frame is taken, where the exchange failed.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

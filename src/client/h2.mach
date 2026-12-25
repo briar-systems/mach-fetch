@@ -159,10 +159,10 @@ fun config() engine_h2.Config {
     value.connection_lane              = memory.LANE_IO;
     value.data_lane                    = memory.LANE_RECEIVE;
     value.header_timeout_ns            = clock.UNBOUNDED_NS;
-    value.request_timeout_ns           = clock.UNBOUNDED_NS;
+    value.request_timeout_ns           = 0;
     value.idle_timeout_ns              = clock.UNBOUNDED_NS;
-    value.write_timeout_ns             = clock.UNBOUNDED_NS;
-    value.total_timeout_ns             = clock.UNBOUNDED_NS;
+    value.write_timeout_ns             = 0;
+    value.total_timeout_ns             = 0;
     ret value;
 }
 
