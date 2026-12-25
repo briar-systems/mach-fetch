@@ -8,7 +8,7 @@
 
 - **Breaking:** `fetch.wake`, `fetch.operation` and `fetch.context` are gone. std has them as `std.io.wake` and `std.io.route`, so a program and the client it uses share one queue, one way to deliver completions and one clock that tests can freeze. `client.attach` takes a `std.io.wake.Waker`, and a program that drives its own runtime delivers completions with `std.io.route.deliver`.
 - **Breaking:** `fetch.clock` keeps `instant`, `after`, `between_ns` and `UNBOUNDED_NS`. The rest is in `std.chrono.time` and `std.chrono.monotonic`.
-- std `^11.10.0`, crypto `^0.31.2`, tls `^0.21.0` and http `^0.31.0` are required. mach-http's parser keeps a head's lines in one storage, so a reader no longer has a line buffer beside it, and takes the same memory as before.
+- std `^11.10.0`, crypto `^0.31.2`, tls `^0.21.0` and http `^0.32.0` are required. mach-http's parser keeps a head's lines in one storage, so a reader no longer has a line buffer beside it, and takes the same memory as before.
 
 ## [0.3.0] - 2026-12-23
 
