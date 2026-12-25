@@ -1,0 +1,270 @@
+# the first way to a peer that works
+#
+# a host has several addresses, and may be there over QUIC beside TCP, and any of
+# them may be dead without a word. so they are tried one after the other, each a
+# short while after the one before unless that has failed already, and all of them
+# go on until one is through (rfc 8305). the others are then given up.
+#
+# a way over TCP is through once it is connected, and one over QUIC once its
+# handshake is done, which is as many round trips. what wins stays here, where its
+# steps land, until the race is closed.
+
+use fetch.client.alarm;
+use fetch.client.call;
+use fetch.client.cause;
+use fetch.client.endpoints;
+use fetch.client.h3;
+use fetch.client.pipe;
+use fetch.clock;
+use pki.cert;
+use A: std.allocator;
+use std.chrono.time;
+use net_async: std.net.async;
+use std.net.ip;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.view;
+use tls_error: tls.error;
+
+# how long each way has before the next is tried beside it
+pub val HEAD_START_NS: u64 = 250000000;
+
+# every address, and one of them over QUIC as well
+val MAX_ENTRANTS: usize = endpoints.MAX_ENDPOINTS + 1;
+
+pub def State: u8;
+pub val RUNNING: State = 1;
+pub val WON:     State = 2;
+# no way is left. `lost` says what became of the last
+pub val LOST: State = 3;
+
+# a way that has not been tried yet
+rec Entrant {
+    endpoint: ip.Endpoint;
+    quic:     bool;
+}
+
+# a way being tried, or that won
+# ---
+# next:     the one begun after it
+# endpoint: where it goes
+# line:     the socket, for a way over TCP
+# quic:     the session, for one over QUIC
+# over:     it is given up
+pub rec Runner {
+    next:     *Runner;
+    endpoint: ip.Endpoint;
+    line:     pipe.Pipe;
+    quic:     *h3.Session;
+    over:     bool;
+}
+
+# ---
+# heap:     where runners and sessions come from
+# driver:   submits their steps
+# owner:    what `notify` is called with
+# notify:   tells the owner that something landed or that the next is due
+# name:     the name a peer over QUIC has a certificate for
+# trust:    the anchors that is verified against
+# calls:    the calls a session will carry
+# entrants: the ways, in the order they are tried
+# count:    how many
+# begun:    how many of them were tried
+# runners:  those that hold something still
+# won:      the one that was through first
+# next_at:  when the next is tried
+# lost:     why the last one that failed did
+# alert:    how TLS failed, when that is why
+pub rec Race {
+    heap:     *A.Allocator;
+    driver:   *net_async.Driver;
+    owner:    ptr;
+    notify:   fun(ptr);
+    name:     view.View;
+    trust:    *cert.TrustStore;
+    calls:    *call.List;
+    entrants: [MAX_ENTRANTS]Entrant;
+    count:    usize;
+    begun:    usize;
+    runners:  *Runner;
+    won:      *Runner;
+    alarm:    alarm.Alarm;
+    next_at:  time.Instant;
+    lost:     cause.Cause;
+    alert:    tls_error.Error;
+}
+
+# a race without entrants. it stays where it is made, since its timer lands there
+pub fun make(race: *Race, heap: *A.Allocator, driver: *net_async.Driver, owner: ptr,
+    notify: fun(ptr)) {
+    race.heap    = heap;
+    race.driver  = driver;
+    race.owner   = owner;
+    race.notify  = notify;
+    race.count   = 0;
+    race.begun   = 0;
+    race.runners = nil;
+    race.won     = nil;
+    race.lost    = cause.CONNECT;
+    race.alert   = tls_error.OK;
+    alarm.make(?race.alarm, driver.core.runtime, owner, notify);
+}
+
+# have a way tried after the ones before it
+pub fun enter(race: *Race, endpoint: ip.Endpoint, quic: bool) {
+    if (race.count == MAX_ENTRANTS) { ret; }
+    race.entrants[race.count] = Entrant{endpoint: endpoint, quic: quic};
+    race.count                = race.count + 1;
+}
+
+# begin with the first, as `advance` is called
+# ---
+# name:  the name of the peer, which stays as it is while the race lasts
+# trust: the anchors a peer over QUIC is verified against
+# calls: the calls a session over QUIC will carry
+pub fun begin(race: *Race, name: view.View, trust: *cert.TrustStore, calls: *call.List,
+    now: time.Instant) {
+    race.name    = name;
+    race.trust   = trust;
+    race.calls   = calls;
+    race.next_at = now;
+}
+
+# move every way on by what has landed, and try the next when it is due
+pub fun advance(race: *Race, now: time.Instant) State {
+    if (race.won != nil) { ret WON; }
+    for {
+        var running: bool    = false;
+        var runner:  *Runner = race.runners;
+        for (runner != nil) {
+            if (!runner.over && through(race, runner, now)) {
+                win(race, runner);
+                ret WON;
+            }
+            running = running || !runner.over;
+            runner  = runner.next;
+        }
+        sweep(race, now);
+
+        if (race.begun == race.count) {
+            if (running) { ret RUNNING; }
+            ret LOST;
+        }
+        if (running && time.instant_before(now, race.next_at)) {
+            # without a timer the next waits for something to land
+            alarm.set(?race.alarm, race.next_at);
+            ret RUNNING;
+        }
+        start(race, race.entrants[race.begun], now);
+        race.begun   = race.begun + 1;
+        race.next_at = clock.after(now, HEAD_START_NS);
+    }
+}
+
+# whether a way is through, and gives it up when it has failed
+fun through(race: *Race, runner: *Runner, now: time.Instant) bool {
+    if (runner.quic != nil) {
+        h3.advance(runner.quic, now);
+        if (runner.quic.state == h3.LOST) { drop(race, runner, runner.quic.lost, runner.quic.alert); }
+        ret runner.quic.state == h3.OPEN;
+    }
+    var step: pipe.Outcome;
+    if (!pipe.take(?runner.line, pipe.CONNECT, ?step)) { ret false; }
+    if (step.lost != cause.NONE) {
+        drop(race, runner, step.lost, tls_error.OK);
+        ret false;
+    }
+    ret true;
+}
+
+fun start(race: *Race, entrant: Entrant, now: time.Instant) {
+    val made: res[*Runner, A.Error] = A.allocate[Runner](race.heap, 1);
+    if (sel made.err) {
+        race.lost = cause.CAPACITY;
+        ret;
+    }
+    val runner: *Runner = made.ok;
+    runner.next     = nil;
+    runner.endpoint = entrant.endpoint;
+    runner.quic     = nil;
+    runner.over     = false;
+    pipe.make(?runner.line, race.driver, race.owner, race.notify);
+    var link: **Runner = ?race.runners;
+    for (@link != nil) { link = ?(@link).next; }
+    @link = runner;
+
+    if (entrant.quic) {
+        runner.quic = h3.open(race.heap, race.driver, race.calls, race.name, race.trust,
+            entrant.endpoint, race.owner, race.notify, now);
+        if (runner.quic == nil) { drop(race, runner, cause.CAPACITY, tls_error.OK); }
+        ret;
+    }
+    if (!pipe.connect(?runner.line, entrant.endpoint)) { drop(race, runner, cause.CONNECT, tls_error.OK); }
+}
+
+fun drop(race: *Race, runner: *Runner, why: cause.Cause, alert: tls_error.Error) {
+    race.lost  = why;
+    race.alert = alert;
+    retire(runner);
+}
+
+fun retire(runner: *Runner) {
+    runner.over = true;
+    pipe.close(?runner.line);
+}
+
+fun win(race: *Race, winner: *Runner) {
+    race.won = winner;
+    alarm.stop(?race.alarm);
+    var runner: *Runner = race.runners;
+    for (runner != nil) {
+        if (runner != winner) { retire(runner); }
+        runner = runner.next;
+    }
+}
+
+# free the ways given up of which nothing is left
+pub fun sweep(race: *Race, now: time.Instant) {
+    var link: **Runner = ?race.runners;
+    for (@link != nil) {
+        val runner: *Runner = @link;
+        if (runner.over && runner.quic != nil && h3.end(runner.quic, race.heap, now)) { runner.quic = nil; }
+        if (runner.over && runner.quic == nil && pipe.closed(?runner.line)) {
+            if (runner == race.won) { race.won = nil; }
+            @link = runner.next;
+            A.deallocate[Runner](race.heap, runner, 1);
+        }
+        or { link = ?runner.next; }
+    }
+}
+
+# give every way up, the one that won too
+pub fun close(race: *Race) {
+    race.begun = race.count;
+    alarm.stop(?race.alarm);
+    var runner: *Runner = race.runners;
+    for (runner != nil) {
+        retire(runner);
+        runner = runner.next;
+    }
+}
+
+# whether a closed race touches no call any more
+pub fun quiet(race: *Race, now: time.Instant) bool {
+    sweep(race, now);
+    var runner: *Runner = race.runners;
+    for (runner != nil) {
+        if (runner.quic != nil || !pipe.quiet(?runner.line)) { ret false; }
+        runner = runner.next;
+    }
+    ret true;
+}
+
+# whether a closed race has given everything back
+pub fun closed(race: *Race, now: time.Instant) bool {
+    sweep(race, now);
+    ret race.runners == nil && alarm.quiet(?race.alarm);
+}

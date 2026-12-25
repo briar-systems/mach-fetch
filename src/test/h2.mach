@@ -14,11 +14,11 @@ use fetch.client.connection;
 #[testing]
 use fetch.client.h2;
 #[testing]
-use fetch.client.h3;
-#[testing]
 use fetch.client.origins;
 #[testing]
 use tls_peer: fetch.client.peer;
+#[testing]
+use fetch.client.race;
 #[testing]
 use fetch.client.url;
 #[testing]
@@ -455,7 +455,7 @@ test quic__silence_gives_way_to_tcp {
 
     # both wait for the one connection, whichever way it opens
     if (!begin(0, "/a") || !begin(1, "/b") || !accept() || !asked(0, 2) || connections() != 1) { ret 2; }
-    if (clock.between_ns(began, clock.instant()) < h3.PATIENCE_NS)                             { ret 3; }
+    if (clock.between_ns(began, clock.instant()) < race.HEAD_START_NS)                         { ret 3; }
     if (!answer(0, 0, "a") || !answered(0, "a") || !answer(0, 1, "b") || !answered(1, "b"))    { ret 4; }
     if (origins.speaks_quic(known, target, clock.instant()) != 0)                              { ret 5; }
     if (!done())                                                                               { ret 6; }

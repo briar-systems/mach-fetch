@@ -148,8 +148,8 @@ steps that never wait, for a thread with other work.
   never sent unverified.
 - **Versions.** An `https` origin is offered HTTP/2 beside HTTP/1.1 and chooses.
   Once one of its responses has said, with `alt-svc`, that it speaks HTTP/3 too,
-  the next connection to it is tried over QUIC. Where that gets no answer, TCP
-  takes over after a moment and HTTP/3 is left alone for a while. The caller
+  the next connection to it is tried over QUIC. TCP is tried beside it when
+  that is slow, and where TCP is through first HTTP/3 is left alone for a while. The caller
   does the same whichever it is, and `Response.version` says it.
   `Request.version` asks for one version only, HTTP/3 without being told of it
   first, and fails with `CAUSE_VERSION` where the origin does not speak it. An
@@ -172,6 +172,10 @@ steps that never wait, for a thread with other work.
   exchanges that run at once share a connection, up to what the peer allows, and
   exchanges begun while the first is still being opened wait for it. Over
   HTTP/1.1 each has its own, kept after a response that delimits itself.
+- **Addresses.** A host with several addresses is tried at one after the other,
+  each a moment after the one before or as soon as that has failed, and the first
+  to connect is used. IPv6 and IPv4 take turns. The address that worked is the
+  first to be tried the next time.
 - **Sending again.** A request goes out a second time, on another connection,
   when the peer has said it did not process it, or when a kept connection turns
   out closed before anything of a response arrived and the request is safe to

@@ -10,6 +10,7 @@
 # gives up leaves its lookup to finish into the table, where the next exchange
 # for that name finds it.
 
+use fetch.client.endpoints;
 use fetch.client.url;
 use fetch.clock;
 use A: std.allocator;
@@ -56,7 +57,7 @@ rec Entry {
     host:     [256]u8;
     host_len: usize;
     state:    EntryState;
-    address:  ip.Endpoint;
+    answers:  endpoints.List;
     settled:  time.Instant;
     scope:    cancel.Scope;
     binding:  io_route.Binding;
@@ -97,7 +98,7 @@ pub fun make(names: *Names, runtime: *io_runtime.Runtime, plane: wake.Waker) boo
     if (!sel pooled.accepted) { ret false; }
     val made: err[resolve_types.Error] = resolve.init_runtime(?names.resolver,
         runtime, ?names.pool, ?names.pages, MAX_ENTRIES,
-        resolve_types.ResultLimits{max_endpoints: 8, max_canonical_name_bytes: 256});
+        resolve_types.ResultLimits{max_endpoints: endpoints.MAX_ENDPOINTS, max_canonical_name_bytes: 256});
     if (sel made.err) {
         worker_pool.shutdown_drain(?names.pool);
         worker_pool.dnit(?names.pool);
@@ -115,26 +116,6 @@ pub fun make(names: *Names, runtime: *io_runtime.Runtime, plane: wake.Waker) boo
         i                 = i + 1;
     }
     names.live = true;
-    ret true;
-}
-
-fun literal(host: view.View, port: u16, output: *ip.Endpoint) bool {
-    if (host.len == 0 || host.len > 63) { ret false; }
-    var text: [64]u8;
-    var i:    usize = 0;
-    for (i < host.len) {
-        text[i] = host.data[i];
-        i       = i + 1;
-    }
-    text[host.len] = 0;
-    val parsed: res[ip.Addr, ip.ParseError] = ip.addr_parse((?text[0])::str);
-    if (sel parsed.err) { ret false; }
-    val address: ip.Addr = parsed.ok;
-    if (address.is_v6 != 0) {
-        @output = ip.endpoint_v6(address.v6, port, 0);
-        ret true;
-    }
-    @output = ip.endpoint_v4(address.v4, port);
     ret true;
 }
 
@@ -206,15 +187,15 @@ fun submit(names: *Names, entry: *Entry, host: view.View) Status {
     ret PENDING;
 }
 
-# one endpoint for `host`: a literal at once, a fresh answer from the table,
-# or PENDING while the system is asked. the answer's port is `port`.
+# where `host` is: a literal at once, a fresh answer from the table, or PENDING
+# while the system is asked. the port of each place is `port`.
 pub fun resolve_host(names: *Names, host: view.View, port: u16,
-    output: *ip.Endpoint) Status {
+    output: *endpoints.List) Status {
     if (names == nil || !names.live || names.closing || output == nil
         || host.data == nil || host.len == 0 || host.len > url.MAX_HOST_BYTES) {
         ret FAILED;
     }
-    if (literal(host, port, output)) { ret OK; }
+    if (endpoints.literal(host, port, output)) { ret OK; }
     val now: time.Instant = clock.instant();
     var i:   usize        = 0;
     for (i < MAX_ENTRIES) {
@@ -223,8 +204,12 @@ pub fun resolve_host(names: *Names, host: view.View, port: u16,
             if (entry.state == RESOLVING) { ret PENDING; }
             val age: u64 = clock.between_ns(entry.settled, now);
             if (entry.state == READY && age < ANSWER_NS) {
-                @output     = entry.address;
-                output.port = port;
+                @output = entry.answers;
+                var each: usize = 0;
+                for (each < output.count) {
+                    output.items[each].port = port;
+                    each                    = each + 1;
+                }
                 ret OK;
             }
             if (entry.state == REFUSED && age < REFUSAL_NS) { ret FAILED; }
@@ -240,19 +225,17 @@ pub fun resolve_host(names: *Names, host: view.View, port: u16,
     ret submit(names, entry, host);
 }
 
-# an ipv4 answer first, since a host without an ipv6 route cannot use the other
-fun choose(resolution: *resolve_types.Resolution, output: *ip.Endpoint) bool {
-    if (resolution.endpoints == nil || resolution.len == 0) { ret false; }
+# the places of an answer, in the order the system would try them but for the two
+# kinds of address taking turns
+fun gather(resolution: *resolve_types.Resolution, output: *endpoints.List) bool {
+    output.count = 0;
     var i: usize = 0;
-    for (i < resolution.len) {
-        if (resolution.endpoints[i].addr.is_v6 == 0) {
-            @output = resolution.endpoints[i];
-            ret true;
-        }
+    for (resolution.endpoints != nil && i < resolution.len) {
+        endpoints.add(output, resolution.endpoints[i]);
         i = i + 1;
     }
-    @output = resolution.endpoints[0];
-    ret true;
+    endpoints.alternate(output);
+    ret output.count != 0;
 }
 
 fun apply(names: *Names, completion: *resolve_types.Completion) {
@@ -261,7 +244,7 @@ fun apply(names: *Names, completion: *resolve_types.Completion) {
         val entry: *Entry = ?names.entries[i];
         if (io_route.context(?entry.binding) == completion.context) {
             entry.state = REFUSED;
-            if (!completion.has_error && choose(?completion.resolution, ?entry.address)) {
+            if (!completion.has_error && gather(?completion.resolution, ?entry.answers)) {
                 entry.state = READY;
             }
             entry.settled = clock.instant();
@@ -356,31 +339,31 @@ fun fixture_close(fixture: *Fixture) bool {
 test resolve_host__literal_and_hosts_file_answer {
     var fixture: Fixture;
     if (!fixture_make(?fixture)) { ret 1; }
-    var endpoint: ip.Endpoint;
+    var places: endpoints.List;
     # a literal never reaches the system
-    if (resolve_host(?fixture.names, view.view("127.0.0.1", 9), 8443, ?endpoint) != OK
-        || endpoint.port != 8443) {
+    if (resolve_host(?fixture.names, view.view("127.0.0.1", 9), 8443, ?places) != OK
+        || places.items[0].port != 8443) {
         fixture_close(?fixture);
         ret 2;
     }
     # localhost is answered by the hosts file on every system this runs on,
     # through the resolver's thread and a completion on the runtime
     var status: Status = resolve_host(?fixture.names, view.view("localhost", 9),
-        80, ?endpoint);
+        80, ?places);
     var rounds: usize = 0;
     for (status == PENDING && rounds < 500) {
         io_route.pump(?fixture.runtime, 10);
         status = resolve_host(?fixture.names, view.view("localhost", 9), 80,
-            ?endpoint);
+            ?places);
         rounds = rounds + 1;
     }
-    if (status != OK || endpoint.port != 80 || !wake.pending(?fixture.wakes)) {
+    if (status != OK || places.items[0].port != 80 || !wake.pending(?fixture.wakes)) {
         fixture_close(?fixture);
         ret 3;
     }
     # the answer is kept, so asking again settles at once
-    if (resolve_host(?fixture.names, view.view("LOCALHOST", 9), 81, ?endpoint) != OK
-        || endpoint.port != 81) {
+    if (resolve_host(?fixture.names, view.view("LOCALHOST", 9), 81, ?places) != OK
+        || places.items[0].port != 81) {
         fixture_close(?fixture);
         ret 4;
     }

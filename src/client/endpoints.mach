@@ -1,0 +1,126 @@
+# the places a host may be reached at, in the order they are tried
+
+use std.net.ip;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view;
+
+# a host with more addresses is as good as reached through these
+pub val MAX_ENDPOINTS: usize = 8;
+
+pub rec List {
+    items: [MAX_ENDPOINTS]ip.Endpoint;
+    count: usize;
+}
+
+pub fun one(endpoint: ip.Endpoint) List {
+    var list: List;
+    add(?list, endpoint);
+    ret list;
+}
+
+# add a place to the end, unless it is there or there is no room
+pub fun add(list: *List, endpoint: ip.Endpoint) {
+    if (list.count == MAX_ENDPOINTS || find(list, endpoint) != list.count) { ret; }
+    list.items[list.count] = endpoint;
+    list.count             = list.count + 1;
+}
+
+# where a place stands in the list, or its count
+fun find(list: *List, endpoint: ip.Endpoint) usize {
+    var i: usize = 0;
+    for (i < list.count && !same(list.items[i], endpoint)) { i = i + 1; }
+    ret i;
+}
+
+fun same(a: ip.Endpoint, b: ip.Endpoint) bool {
+    ret a.port == b.port && a.scope == b.scope && ip.addr_equal(a.addr, b.addr);
+}
+
+# move the place at `from` up to `to`, behind which the others keep their order
+fun lift(list: *List, from: usize, to: usize) {
+    val endpoint: ip.Endpoint = list.items[from];
+    var i:        usize       = from;
+    for (i > to) {
+        list.items[i] = list.items[i - 1];
+        i             = i - 1;
+    }
+    list.items[to] = endpoint;
+}
+
+# have the two kinds of address take turns, the system's first choice leading, so
+# that a network with only one of them costs one attempt (rfc 8305 section 4)
+pub fun alternate(list: *List) {
+    var at: usize = 1;
+    for (at < list.count) {
+        var next: usize = at;
+        for (next < list.count
+            && list.items[next].addr.is_v6 == list.items[at - 1].addr.is_v6) { next = next + 1; }
+        if (next == list.count) { ret; }
+        lift(list, next, at);
+        at = at + 1;
+    }
+}
+
+# try a place first, where the list has it
+pub fun favour(list: *List, endpoint: ip.Endpoint) {
+    val at: usize = find(list, endpoint);
+    if (at != list.count) { lift(list, at, 0); }
+}
+
+# read an address written out, which needs no looking up
+# ---
+# host: the host of an url
+# port: the port to reach it at
+# list: the one place it is, when it is an address
+# ret:  whether it is
+pub fun literal(host: view.View, port: u16, list: *List) bool {
+    if (host.len == 0 || host.len > 63) { ret false; }
+    var text: [64]u8;
+    var i:    usize = 0;
+    for (i < host.len) {
+        text[i] = host.data[i];
+        i       = i + 1;
+    }
+    text[host.len] = 0;
+    val parsed: res[ip.Addr, ip.ParseError] = ip.addr_parse((?text[0])::str);
+    if (sel parsed.err)       { ret false; }
+    if (parsed.ok.is_v6 != 0) { @list = one(ip.endpoint_v6(parsed.ok.v6, port, 0)); }
+    or                        { @list = one(ip.endpoint_v4(parsed.ok.v4, port)); }
+    ret true;
+}
+
+#[testing]
+fun four(last: u8) ip.Endpoint {
+    ret ip.endpoint(192, 0, 2, last, 80);
+}
+
+#[testing]
+fun six(last: u8) ip.Endpoint {
+    var address: ip.IPv6 = ip.ipv6_loopback();
+    address.octets[15] = last;
+    ret ip.endpoint_v6(address, 80, 0);
+}
+
+test alternate__the_kinds_take_turns {
+    var list: List;
+    add(?list, six(1));
+    add(?list, six(2));
+    add(?list, six(2));
+    add(?list, six(3));
+    add(?list, four(1));
+    add(?list, four(2));
+    if (list.count != 5) { ret 1; }
+    alternate(?list);
+    if (!same(list.items[0], six(1)) || !same(list.items[1], four(1)) || !same(list.items[2], six(2))
+        || !same(list.items[3], four(2)) || !same(list.items[4], six(3))) { ret 2; }
+
+    favour(?list, four(2));
+    if (!same(list.items[0], four(2)) || !same(list.items[1], six(1)) || !same(list.items[4], six(3))) { ret 3; }
+    favour(?list, four(9));
+    if (!same(list.items[0], four(2)) || list.count != 5) { ret 4; }
+}

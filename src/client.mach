@@ -41,6 +41,7 @@ use fetch.client.alarm;
 use calls:  fetch.client.call;
 use causes: fetch.client.cause;
 use fetch.client.connection;
+use fetch.client.endpoints;
 use fetch.client.names;
 #[testing]
 use fetch.client.origination;
@@ -391,24 +392,9 @@ pub rec Exchange {
 }
 
 fun resolve_literal(context: ptr, host: view.View, port: u16,
-    output: *ip.Endpoint) Status {
-    if (output == nil || host.len == 0 || host.len > 63) { ret FAILED; }
-    var text: [64]u8;
-    var i:    usize = 0;
-    for (i < host.len) {
-        text[i] = host.data[i];
-        i       = i + 1;
-    }
-    text[host.len] = 0;
-    val parsed: res[ip.Addr, ip.ParseError] = ip.addr_parse((?text[0])::str);
-    if (sel parsed.err) { ret FAILED; }
-    val address: ip.Addr = parsed.ok;
-    if (address.is_v6 != 0) {
-        @output = ip.endpoint_v6(address.v6, port, 0);
-        ret OK;
-    }
-    @output = ip.endpoint_v4(address.v4, port);
-    ret OK;
+    output: *endpoints.List) Status {
+    if (endpoints.literal(host, port, output)) { ret OK; }
+    ret FAILED;
 }
 
 # a client that reaches only address literals and routed hosts. every other
@@ -418,7 +404,7 @@ pub fun literal_addresses() Addresses {
 }
 
 fun resolve_named(context: ptr, host: view.View, port: u16,
-    output: *ip.Endpoint) Status {
+    output: *endpoints.List) Status {
     val answered: names.Status = names.resolve_host(context::*names.Names, host,
         port, output);
     if (answered == names.OK)      { ret OK; }
@@ -441,7 +427,11 @@ pub fun system_addresses(table: *names.Names) Addresses {
 pub fun resolve_now(host: view.View, port: u16, output: *ip.Endpoint) bool {
     if (output == nil || host.data == nil || host.len == 0
         || host.len > urls.MAX_HOST_BYTES) { ret false; }
-    if (resolve_literal(nil, host, port, output) == OK) { ret true; }
+    var places: endpoints.List;
+    if (endpoints.literal(host, port, ?places)) {
+        @output = places.items[0];
+        ret true;
+    }
     var text: [256]u8;
     var i:    usize = 0;
     for (i < host.len) {
@@ -1978,7 +1968,7 @@ fun kept_for(fixture: *Fixture) bool {
 #[testing]
 fun reading_nothing(d: *Duplex) bool {
     ret stage(?d.fixture.engine) == HELD
-        && !pipe.busy(?d.fixture.engine.connection.line, pipe.READ);
+        && !pipe.busy(d.fixture.engine.connection.line, pipe.READ);
 }
 
 #[testing]

@@ -5,9 +5,8 @@
 # joins while it opens waits, and when it is open as many are sent as it takes.
 # the rest are let go, still waiting, for whoever sent them to find another.
 #
-# where http/3 is worth a try the connection opens over QUIC, and goes on over TCP
-# when that does not work and any version would do. the calls waiting for it see
-# one connection either way.
+# a `race` finds a way to the origin, among its addresses and over QUIC where http/3
+# is worth a try. the calls waiting for the connection see one either way.
 #
 # what a call goes through is the lane's: `h1` carries one at a time, `h2` and `h3`
 # many.
@@ -22,6 +21,7 @@
 use fetch.client.alternative;
 use fetch.client.call;
 use fetch.client.cause;
+use fetch.client.endpoints;
 use fetch.client.h1;
 use fetch.client.h2;
 use fetch.client.h3;
@@ -29,6 +29,7 @@ use fetch.client.origination;
 use fetch.client.origins;
 use fetch.client.pipe;
 use fetch.client.proposal;
+use fetch.client.race;
 use fetch.client.version;
 use fetch.clock;
 use pki.cert;
@@ -52,7 +53,7 @@ pub val FAILED:  Status = 3;
 
 # resolution is a step, not a call, so an asynchronous resolver reports PENDING
 # until its own completion arrives without changing anything above it
-pub def ResolveFun: fun(ptr, view.View, u16, *ip.Endpoint) Status;
+pub def ResolveFun: fun(ptr, view.View, u16, *endpoints.List) Status;
 
 pub rec Addresses {
     ctx:     ptr;
@@ -109,11 +110,11 @@ pub rec Plan {
 # shared:  what it is made of
 # plan:    where it goes
 # state:   how far it has come
-# line:    its bytes, over TCP
+# race:    finds the way to its peer, and keeps the one that won
+# line:    its bytes, over TCP, once it is connected
 # speaks:  the version it carries, once it is open
 # session: its http/2 session, when it carries that
-# quic:    its http/3 session, from the try on. one it does not go on with is
-#          ended while the connection opens over TCP
+# quic:    its http/3 session, when it carries that
 # calls:   the calls it has
 # served:  how many it has carried to their end
 # rested:  when it was last left without a call
@@ -122,7 +123,8 @@ pub rec Connection {
     shared:  *Shared;
     plan:    Plan;
     state:   State;
-    line:    pipe.Pipe;
+    race:    race.Race;
+    line:    *pipe.Pipe;
     speaks:  version.Version;
     session: *h2.Session;
     quic:    *h3.Session;
@@ -146,12 +148,13 @@ pub fun open(shared: *Shared, plan: *Plan, now: time.Instant) *Connection {
     connection.plan    = @plan;
     connection.state   = RESOLVING;
     connection.speaks  = version.ANY;
+    connection.line    = nil;
     connection.session = nil;
     connection.quic    = nil;
     connection.calls   = call.empty();
     connection.served  = 0;
     connection.rested  = now;
-    pipe.make(?connection.line, shared.driver, (connection)::ptr, landed);
+    race.make(?connection.race, ?shared.heap, shared.driver, (connection)::ptr, landed);
     ret connection;
 }
 
@@ -200,7 +203,7 @@ fun seat(connection: *Connection, value: *call.Call, now: time.Instant) bool {
     }
     if (connection.calls.count != 0) { ret false; }
     call.bind(?connection.calls, value, version.HTTP11, now);
-    h1.start(?connection.line, value);
+    h1.start(connection.line, value);
     ret true;
 }
 
@@ -214,7 +217,7 @@ pub fun pull(connection: *Connection, value: *call.Call, now: time.Instant) {
     if (connection.state != OPEN)           { ret; }
     if (connection.speaks == version.HTTP2) { h2.pull(connection.session, value); }
     or (connection.speaks == version.HTTP3) { h3.pull(connection.quic, value); }
-    or (value.state == call.HELD)           { h1.pull(?connection.line, value); }
+    or (value.state == call.HELD)           { h1.pull(connection.line, value); }
     advance(connection, now);
 }
 
@@ -254,7 +257,7 @@ pub fun leave(connection: *Connection, value: *call.Call, now: time.Instant) {
 pub fun close(connection: *Connection, now: time.Instant) {
     if (connection.state == CLOSING || connection.state == CLOSED) { ret; }
     connection.state = CLOSING;
-    pipe.close(?connection.line);
+    race.close(?connection.race);
     finish_close(connection, now);
 }
 
@@ -263,21 +266,12 @@ fun finish_close(connection: *Connection, now: time.Instant) {
         if (!h2.end(connection.session, ?connection.shared.heap, now)) { ret; }
         connection.session = nil;
     }
-    if (!end_quic(connection, now))    { ret; }
-    if (!pipe.quiet(?connection.line)) { ret; }
+    if (!race.quiet(?connection.race, now)) { ret; }
+    connection.quic = nil;
     for (connection.calls.first != nil) { let_go(connection, connection.calls.first); }
-    if (!pipe.closed(?connection.line)) { ret; }
+    if (!race.closed(?connection.race, now)) { ret; }
     connection.state = CLOSED;
     wake.wake(?connection.shared.plane);
-}
-
-# ---
-# ret: whether nothing of its http/3 session is left
-fun end_quic(connection: *Connection, now: time.Instant) bool {
-    if (connection.quic == nil)                                 { ret true; }
-    if (!h3.end(connection.quic, ?connection.shared.heap, now)) { ret false; }
-    connection.quic = nil;
-    ret true;
 }
 
 # release a call and tell its owner, who may have been waiting for that alone
@@ -298,10 +292,10 @@ fun landed(owner: ptr) {
 pub fun advance(connection: *Connection, now: time.Instant) {
     if (opening(connection)) { advance_opening(connection, now); }
     if (connection.state == OPEN) {
-        if (connection.speaks != version.HTTP3) { end_quic(connection, now); }
+        race.sweep(?connection.race, now);
         if (connection.speaks == version.HTTP2) { h2.advance(connection.session, now); }
         or (connection.speaks == version.HTTP3) { h3.advance(connection.quic, now); }
-        or (connection.calls.first != nil)      { h1.advance(?connection.line, connection.calls.first, now); }
+        or (connection.calls.first != nil)      { h1.advance(connection.line, connection.calls.first, now); }
         sweep(connection, now);
     }
     if (connection.state == CLOSING) { finish_close(connection, now); }
@@ -319,7 +313,7 @@ fun sweep(connection: *Connection, now: time.Instant) {
             wake.wake(?connection.shared.plane);
         }
         # what is under way over http/1.1 is in the call's own buffers
-        val held: bool = !carries_many(connection) && !pipe.quiet(?connection.line);
+        val held: bool = !carries_many(connection) && !pipe.quiet(connection.line);
         if (!call.in_flight(value) && held) { reusable = false; }
         or (!call.in_flight(value)) {
             if (value.state == call.COMPLETE) { connection.served = connection.served + 1; }
@@ -350,123 +344,120 @@ fun note_alternative(connection: *Connection, value: *call.Call, now: time.Insta
         alternative.find(value.parsed.fields, origins.host_of(origin)), now);
 }
 
-# whether it is still opening over QUIC, or has opened that way
-fun over_quic(connection: *Connection) bool {
-    ret connection.quic != nil && !connection.quic.ending;
+# look the origin up, unless a route says where it is
+fun resolve(connection: *Connection, places: *endpoints.List) Status {
+    val plan: *Plan = ?connection.plan;
+    if (plan.routed) {
+        @places = endpoints.one(plan.endpoint);
+        ret OK;
+    }
+    val addresses: Addresses = connection.shared.addresses;
+    val status:    Status    = addresses.resolve(addresses.ctx, origins.host_of(?plan.origin),
+        plan.origin.port, places);
+    if (status == OK && places.count == 0) { ret FAILED; }
+    ret status;
 }
 
-# begin with QUIC, or with TCP
-fun reach(connection: *Connection, now: time.Instant) {
-    if (connection.plan.quic != 0) {
-        var peer: ip.Endpoint = connection.plan.endpoint;
-        peer.port       = connection.plan.quic;
-        connection.quic = h3.open(?connection.shared.heap, connection.shared.driver,
-            ?connection.calls, origins.host_of(?connection.plan.origin), connection.shared.trust,
-            peer, connection.plan.asked == version.ANY, (connection)::ptr, landed, now);
-        if (connection.quic != nil) {
-            connection.state = HANDSHAKING;
-            ret;
-        }
-        if (connection.plan.asked == version.HTTP3) {
-            fail_opening(connection, cause.CAPACITY, now);
-            ret;
-        }
+# begin the race for the origin's places. where any version would do, the first of
+# them is tried over QUIC and then all over TCP
+fun set_off(connection: *Connection, places: *endpoints.List, now: time.Instant) {
+    val shared: *Shared = connection.shared;
+    val plan:   *Plan   = ?connection.plan;
+    if (!plan.routed) { origins.favour(?shared.known, ?plan.origin, places); }
+    var i: usize = 0;
+    for (plan.quic != 0 && i < places.count && (i == 0 || plan.asked == version.HTTP3)) {
+        var place: ip.Endpoint = places.items[i];
+        place.port = plan.quic;
+        race.enter(?connection.race, place, true);
+        i = i + 1;
     }
-    reach_stream(connection, now);
-}
-
-fun reach_stream(connection: *Connection, now: time.Instant) {
-    if (!pipe.connect(?connection.line, connection.plan.endpoint)) {
-        fail_opening(connection, cause.CONNECT, now);
-        ret;
+    i = 0;
+    for (plan.asked != version.HTTP3 && i < places.count) {
+        race.enter(?connection.race, places.items[i], false);
+        i = i + 1;
     }
+    race.begin(?connection.race, origins.host_of(?plan.origin), shared.trust,
+        ?connection.calls, now);
     connection.state = CONNECTING;
 }
 
-# move the try over QUIC on. when it does not work and another version would do,
-# TCP takes over and the next connections begin there
-fun advance_quic(connection: *Connection, now: time.Instant) {
-    h3.advance(connection.quic, now);
-    if (connection.quic.state == h3.OPENING) { ret; }
-    progress_all(connection, now);
-    if (connection.quic.state == h3.OPEN) {
+# the race is won, and its winner is what the connection goes on with
+fun reached(connection: *Connection, now: time.Instant) {
+    val shared: *Shared      = connection.shared;
+    val plan:   *Plan        = ?connection.plan;
+    val won:    *race.Runner = connection.race.won;
+    if (!plan.routed) {
+        var place: ip.Endpoint = won.endpoint;
+        place.port = plan.origin.port;
+        origins.remember(?shared.known, ?plan.origin, place);
+    }
+    if (won.quic != nil) {
+        connection.quic = won.quic;
         opened(connection, version.HTTP3, now);
         ret;
     }
-    if (connection.plan.asked == version.HTTP3) {
-        fail_opening(connection, connection.quic.lost, now);
+    connection.line = ?won.line;
+    if (plan.quic != 0) { origins.break_quic(?shared.known, ?plan.origin, now); }
+
+    if (!plan.secured) {
+        # nothing says which version a cleartext peer speaks, so it is http/1.1
+        # unless whoever asks already knows (rfc 9113 section 3.3)
+        var speaks: version.Version = version.HTTP11;
+        if (plan.asked == version.HTTP2) { speaks = version.HTTP2; }
+        opened(connection, speaks, now);
         ret;
     }
-    origins.break_quic(?connection.shared.known, ?connection.plan.origin, now);
-    end_quic(connection, now);
-    reach_stream(connection, now);
+    # the certificate is verified for the name the url gives, whatever address
+    # a route sent us to
+    val why: cause.Cause = pipe.secure(connection.line, origins.host_of(?plan.origin),
+        shared.trust, proposal.Offer{h2: plan.asked != version.HTTP11,
+        http11: plan.asked != version.HTTP2});
+    if (why != cause.NONE) {
+        fail_opening(connection, why, connection.line.alert, now);
+        ret;
+    }
+    connection.state = HANDSHAKING;
 }
 
 fun advance_opening(connection: *Connection, now: time.Instant) {
-    val shared: *Shared = connection.shared;
     if (connection.state == RESOLVING) {
         # http/3 is always secured, and a peer that is not has no other version
         if (connection.plan.asked == version.HTTP3 && !connection.plan.secured) {
-            fail_opening(connection, cause.VERSION, now);
+            fail_opening(connection, cause.VERSION, tls_error.OK, now);
             ret;
         }
-        var status: Status = OK;
-        if (!connection.plan.routed) {
-            status = shared.addresses.resolve(shared.addresses.ctx,
-                origins.host_of(?connection.plan.origin), connection.plan.origin.port,
-                ?connection.plan.endpoint);
-        }
+        var places: endpoints.List;
+        val status: Status = resolve(connection, ?places);
         if (status == PENDING) { ret; }
         if (status != OK) {
-            fail_opening(connection, cause.ADDRESS, now);
+            fail_opening(connection, cause.ADDRESS, tls_error.OK, now);
             ret;
         }
         progress_all(connection, now);
-        reach(connection, now);
+        set_off(connection, ?places, now);
     }
-    if (over_quic(connection)) {
-        advance_quic(connection, now);
-        if (over_quic(connection)) { ret; }
+
+    if (connection.state == CONNECTING) {
+        val state: race.State = race.advance(?connection.race, now);
+        if (state == race.RUNNING) { ret; }
+        progress_all(connection, now);
+        if (state == race.LOST) {
+            fail_opening(connection, connection.race.lost, connection.race.alert, now);
+            ret;
+        }
+        reached(connection, now);
     }
-    or { end_quic(connection, now); }
 
     var step: pipe.Outcome;
-    if (connection.state == CONNECTING && pipe.take(?connection.line, pipe.CONNECT, ?step)) {
+    if (connection.state == HANDSHAKING && pipe.take(connection.line, pipe.HANDSHAKE, ?step)) {
         progress_all(connection, now);
         if (step.lost != cause.NONE) {
-            fail_opening(connection, step.lost, now);
+            fail_opening(connection, step.lost, connection.line.alert, now);
             ret;
         }
-        if (!connection.plan.secured) {
-            # nothing says which version a cleartext peer speaks, so it is http/1.1
-            # unless whoever asks already knows (rfc 9113 section 3.3)
-            var speaks: version.Version = version.HTTP11;
-            if (connection.plan.asked == version.HTTP2) { speaks = version.HTTP2; }
-            opened(connection, speaks, now);
-            ret;
-        }
-        # the certificate is verified for the name the url gives, whatever address
-        # a route sent us to
-        val why: cause.Cause = pipe.secure(?connection.line,
-            origins.host_of(?connection.plan.origin), shared.trust,
-            proposal.Offer{h2: connection.plan.asked != version.HTTP11,
-            http11: connection.plan.asked != version.HTTP2});
-        if (why != cause.NONE) {
-            fail_opening(connection, why, now);
-            ret;
-        }
-        connection.state = HANDSHAKING;
-    }
-
-    if (connection.state == HANDSHAKING && pipe.take(?connection.line, pipe.HANDSHAKE, ?step)) {
-        progress_all(connection, now);
-        if (step.lost != cause.NONE) {
-            fail_opening(connection, step.lost, now);
-            ret;
-        }
-        val selected: origination.Selected = pipe.selected(?connection.line);
+        val selected: origination.Selected = pipe.selected(connection.line);
         if (selected == origination.SELECTED_H2)    { opened(connection, version.HTTP2, now); }
-        or (connection.plan.asked == version.HTTP2) { fail_opening(connection, cause.VERSION, now); }
+        or (connection.plan.asked == version.HTTP2) { fail_opening(connection, cause.VERSION, connection.line.alert, now); }
         or                                          { opened(connection, version.HTTP11, now); }
     }
 }
@@ -481,9 +472,8 @@ fun progress_all(connection: *Connection, now: time.Instant) {
 }
 
 # the calls waited for this connection, and share its end
-fun fail_opening(connection: *Connection, why: cause.Cause, now: time.Instant) {
-    var alert: tls_error.Error = connection.line.alert;
-    if (over_quic(connection)) { alert = connection.quic.alert; }
+fun fail_opening(connection: *Connection, why: cause.Cause, alert: tls_error.Error,
+    now: time.Instant) {
     var value: *call.Call = connection.calls.first;
     for (value != nil) {
         value.alert = alert;
@@ -501,10 +491,10 @@ fun opened(connection: *Connection, speaks: version.Version, now: time.Instant) 
         origins.learn(?connection.shared.known, ?connection.plan.origin, speaks, now);
     }
     if (speaks == version.HTTP2) {
-        connection.session = h2.open(?connection.shared.heap, ?connection.line,
+        connection.session = h2.open(?connection.shared.heap, connection.line,
             ?connection.calls, now);
         if (connection.session == nil) {
-            fail_opening(connection, cause.CAPACITY, now);
+            fail_opening(connection, cause.CAPACITY, tls_error.OK, now);
             ret;
         }
     }
