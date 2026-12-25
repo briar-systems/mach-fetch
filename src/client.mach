@@ -5,7 +5,7 @@
 # handshake, writing and reading are each a submission and a completion, so a
 # peer that stops answering costs a bounded wait on the exchange's deadline and
 # never a stalled loop. whoever owns the runtime delivers its completions with
-# `operation.deliver`, and every completion wakes the client's plane so the
+# `io_route.deliver`, and every completion wakes the client's plane so the
 # exchange is stepped on the owner's next turn rather than at its deadline.
 #
 # a request is https unless its url says otherwise, and https is verified
@@ -35,22 +35,23 @@ use fetch.client.origination;
 use tls_peer: fetch.client.peer;
 use fetch.client.wire;
 use fetch.clock;
-use contexts: fetch.context;
 #[testing]
 use fetch.events;
-use fetch.operation;
-use fetch.wake;
 use http.core.field;
 use http.core.method;
 use http.core.status;
 use pki.cert;
 use A: std.allocator;
 use std.allocator.page;
+#[testing]
+use std.chrono.monotonic;
 use std.chrono.time;
 use io_error:  std.io.error;
 use io_handle: std.io.handle;
 use std.io.lifecycle;
+use io_route:   std.io.route;
 use io_runtime: std.io.runtime;
+use std.io.wake;
 #[testing]
 use std.memory;
 use net_async: std.net.async;
@@ -320,8 +321,7 @@ rec Connection {
     stream:      tcp.Stream;
     stream_live: bool;
     tls:         origination.Handle;
-    operations:  [OP_COUNT]operation.Operation;
-    contexts:    [OP_COUNT]contexts.ConnectionContext;
+    bindings:    [OP_COUNT]io_route.Binding;
     outstanding: [OP_COUNT]bool;
     scope:       cancel.Scope;
     scope_live:  bool;
@@ -520,11 +520,8 @@ pub fun make(client: *Client, addresses: Addresses) bool {
         reset_connection(connection);
         var slot: usize = 0;
         for (slot < OP_COUNT) {
-            if (!operation.bind_operation(?connection.operations[slot],
-                ?connection.contexts[slot], (connection)::ptr, settle, slot)) {
-                ret false;
-            }
-            slot = slot + 1;
+            connection.bindings[slot] = io_route.make((connection)::ptr, settle, slot);
+            slot                      = slot + 1;
         }
         i = i + 1;
     }
@@ -830,7 +827,7 @@ fun oldest_kept(client: *Client) *Connection {
 }
 
 fun context_of(connection: *Connection, slot: usize) usize {
-    ret (?connection.contexts[slot])::usize;
+    ret io_route.context(?connection.bindings[slot]);
 }
 
 # the exchange's first submissions: a kept connection to the host is written
@@ -1524,12 +1521,9 @@ pub fun open_loop(loop: *Loop, trust: *cert.TrustStore) bool {
         ret false;
     }
     loop.driver_live = true;
-    if (!wake.make(?loop.wakes, ?loop.pages)) {
-        release_loop(loop);
-        ret false;
-    }
+    wake.init(?loop.wakes, ?loop.pages);
     loop.wakes_live = true;
-    val plane: wake.Waker = wake.waker(?loop.wakes, wake.PLANE_OWNER);
+    val plane: wake.Waker = wake.waker(?loop.wakes, 0);
     if (!names.make(?loop.names, ?loop.runtime, plane)) {
         release_loop(loop);
         ret false;
@@ -1547,7 +1541,7 @@ pub fun open_loop(loop: *Loop, trust: *cert.TrustStore) bool {
 
 fun release_loop(loop: *Loop) {
     if (loop.wakes_live) {
-        wake.destroy(?loop.wakes);
+        wake.dnit(?loop.wakes);
         loop.wakes_live = false;
     }
     if (loop.driver_live) {
@@ -1571,7 +1565,7 @@ pub fun client(loop: *Loop) *Client {
 # exchanges.
 pub fun turn(loop: *Loop, timeout_ms: i32) bool {
     if (loop == nil || !loop.live) { ret false; }
-    operation.pump(?loop.runtime, timeout_ms);
+    io_route.pump(?loop.runtime, timeout_ms);
     var woken: bool = false;
     var wakes: [8]wake.Wake;
     for (wake.take(?loop.wakes, ?wakes[0], 8) != 0) { woken = true; }
@@ -1634,7 +1628,7 @@ pub fun close_loop(loop: *Loop) Status {
         if (closed == names.OK) { loop.names_live = false; }
     }
     if (stopped != OK || closed != names.OK) {
-        operation.pump(?loop.runtime, 10);
+        io_route.pump(?loop.runtime, 10);
         ret PENDING;
     }
     release_loop(loop);
@@ -1702,14 +1696,10 @@ fun fixture_make(fixture: *Fixture) bool {
         io_runtime.dnit(?fixture.runtime);
         ret false;
     }
-    if (!wake.make(?fixture.wakes, ?fixture.pages)) {
-        net_async.dnit(?fixture.driver);
-        io_runtime.dnit(?fixture.runtime);
-        ret false;
-    }
+    wake.init(?fixture.wakes, ?fixture.pages);
     if (!make(?fixture.client, literal_addresses())
         || !attach(?fixture.client, ?fixture.driver,
-        wake.waker(?fixture.wakes, wake.PLANE_OWNER))) { ret false; }
+        wake.waker(?fixture.wakes, 0))) { ret false; }
     ret make_exchange(?fixture.engine, ?fixture.request[0], 4096,
         ?fixture.response[0], 8192, ?fixture.items[0], 32,
         field.limits(32, 8192, 128, 4096));
@@ -1719,7 +1709,7 @@ fun fixture_make(fixture: *Fixture) bool {
 # and poll the exchange when it was woken
 #[testing]
 fun turn_fixture(fixture: *Fixture, timeout_ms: i32) Status {
-    operation.pump(?fixture.runtime, timeout_ms);
+    io_route.pump(?fixture.runtime, timeout_ms);
     var wakes: [4]wake.Wake;
     var taken: usize = wake.take(?fixture.wakes, ?wakes[0], 4);
     for (taken != 0) {
@@ -1747,7 +1737,7 @@ fun fixture_destroy(fixture: *Fixture) bool {
     settle_client(fixture);
     val destroyed: bool = destroy_exchange(?fixture.engine)
         && shutdown(?fixture.client) == OK;
-    wake.destroy(?fixture.wakes);
+    wake.dnit(?fixture.wakes);
     net_async.dnit(?fixture.driver);
     io_runtime.dnit(?fixture.runtime);
     ret destroyed;
@@ -2230,7 +2220,7 @@ rec Duplex {
 # `window` is how much of the response buffer the exchange is given
 #[testing]
 fun duplex_make(d: *Duplex, secure: bool, window: usize) bool {
-    clock.freeze();
+    monotonic.freeze();
     d.secure = secure;
     d.tls    = origination.no_handle();
     if (!fixture_make(?d.fixture) || !peer_make(?d.peer)
@@ -2251,9 +2241,9 @@ fun duplex_destroy(d: *Duplex) bool {
 
 #[testing]
 fun pass(ms: i32) {
-    clock.skip_waits(true);
-    clock.wait_ms(ms);
-    clock.skip_waits(false);
+    monotonic.skip_waits(true);
+    monotonic.wait_ms(ms);
+    monotonic.skip_waits(false);
 }
 
 # turns until the peer's own tls operation has settled

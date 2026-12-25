@@ -11,14 +11,13 @@
 # for that name finds it.
 
 use fetch.clock;
-use contexts: fetch.context;
-use fetch.operation;
-use fetch.wake;
 use A: std.allocator;
 use std.allocator.page;
 use std.chrono.time;
 use io_error:   std.io.error;
+use io_route:   std.io.route;
 use io_runtime: std.io.runtime;
+use std.io.wake;
 use std.net.ip;
 use std.net.resolve;
 use resolve_types: std.net.resolve.types;
@@ -53,15 +52,14 @@ val READY:     EntryState = 2;
 val REFUSED:   EntryState = 3;
 
 rec Entry {
-    names:     *Names;
-    host:      [256]u8;
-    host_len:  usize;
-    state:     EntryState;
-    address:   ip.Endpoint;
-    settled:   time.Instant;
-    scope:     cancel.Scope;
-    operation: operation.Operation;
-    context:   contexts.ConnectionContext;
+    names:    *Names;
+    host:     [256]u8;
+    host_len: usize;
+    state:    EntryState;
+    address:  ip.Endpoint;
+    settled:  time.Instant;
+    scope:    cancel.Scope;
+    binding:  io_route.Binding;
     # the lookup's completion has not landed
     outstanding: bool;
     scope_live:  bool;
@@ -85,7 +83,7 @@ fun operation_ok(outcome: cancel.Operation) bool {
 }
 
 # lookups are submitted on `runtime` and their completions are delivered by
-# whoever waits on it, through `operation.deliver`. each one wakes `plane`.
+# whoever waits on it, through `io_route.deliver`. each one wakes `plane`.
 # the names stay where they are made until `close` reports OK.
 pub fun make(names: *Names, runtime: *io_runtime.Runtime, plane: wake.Waker) bool {
     if (names == nil || runtime == nil) { ret false; }
@@ -113,9 +111,8 @@ pub fun make(names: *Names, runtime: *io_runtime.Runtime, plane: wake.Waker) boo
         entry.host_len    = 0;
         entry.outstanding = false;
         entry.scope_live  = false;
-        operation.bind_operation(?entry.operation, ?entry.context,
-            (entry)::ptr, settle, i);
-        i = i + 1;
+        entry.binding     = io_route.make((entry)::ptr, settle, i);
+        i                 = i + 1;
     }
     names.live = true;
     ret true;
@@ -198,7 +195,7 @@ fun submit(names: *Names, entry: *Entry, host: view.View) Status {
         flags:       0,
     };
     val submitted: res[io_runtime.Token, resolve_types.Error] = resolve.submit_runtime(
-        ?names.resolver, ?entry.scope, ?query, (?entry.context)::usize);
+        ?names.resolver, ?entry.scope, ?query, io_route.context(?entry.binding));
     if (sel submitted.err) {
         cancel.dnit(?entry.scope);
         entry.scope_live = false;
@@ -262,7 +259,7 @@ fun apply(names: *Names, completion: *resolve_types.Completion) {
     var i: usize = 0;
     for (i < MAX_ENTRIES) {
         val entry: *Entry = ?names.entries[i];
-        if ((?entry.context)::usize == completion.context) {
+        if (io_route.context(?entry.binding) == completion.context) {
             entry.state = REFUSED;
             if (!completion.has_error && choose(?completion.resolution, ?entry.address)) {
                 entry.state = READY;
@@ -336,10 +333,10 @@ rec Fixture {
 fun fixture_make(fixture: *Fixture) bool {
     page.make(?fixture.pages);
     val made: err[io_error.Error] = io_runtime.init(?fixture.runtime, ?fixture.pages, 8);
-    if (sel made.err)                               { ret false; }
-    if (!wake.make(?fixture.wakes, ?fixture.pages)) { ret false; }
+    if (sel made.err) { ret false; }
+    wake.init(?fixture.wakes, ?fixture.pages);
     ret make(?fixture.names, ?fixture.runtime,
-        wake.waker(?fixture.wakes, wake.PLANE_OWNER));
+        wake.waker(?fixture.wakes, 0));
 }
 
 #[testing]
@@ -347,11 +344,11 @@ fun fixture_close(fixture: *Fixture) bool {
     var status: Status = close(?fixture.names);
     var rounds: usize  = 0;
     for (status == PENDING && rounds < 1000) {
-        operation.pump(?fixture.runtime, 10);
+        io_route.pump(?fixture.runtime, 10);
         status = close(?fixture.names);
         rounds = rounds + 1;
     }
-    wake.destroy(?fixture.wakes);
+    wake.dnit(?fixture.wakes);
     io_runtime.dnit(?fixture.runtime);
     ret status == OK;
 }
@@ -372,7 +369,7 @@ test resolve_host__literal_and_hosts_file_answer {
         80, ?endpoint);
     var rounds: usize = 0;
     for (status == PENDING && rounds < 500) {
-        operation.pump(?fixture.runtime, 10);
+        io_route.pump(?fixture.runtime, 10);
         status = resolve_host(?fixture.names, view.view("localhost", 9), 80,
             ?endpoint);
         rounds = rounds + 1;

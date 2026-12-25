@@ -1,6 +1,6 @@
 [project]
 id = "fetch"
-version = "0.3.0"
+version = "0.4.0"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -63,8 +63,8 @@ need = []
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^11.9.0"
-pin = "0d4cc6fae2d46a1d3ff0620ccd302217de3d1bd7"
+version = "^11.10.0"
+pin = "c1e025837602915aa3038a8c19867d377c8e1ca7"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
@@ -83,8 +83,8 @@ pin = "6a580fb333356fd5dffef4315825272b58aff6d9"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.30.4"
-pin = "bba2a8d81f51c8ea583e499c21935f576aa11096"
+version = "^0.32.0"
+pin = "a35cd308c2aab8a3457e1e0d4b366792dbffbd95"
 
 [dep.encoding]
 pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"

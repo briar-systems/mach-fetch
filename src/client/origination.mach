@@ -25,15 +25,14 @@
 use crypto.contracts;
 use crypto.secret;
 use system_entropy: crypto.system.entropy;
-use contexts:       fetch.context;
 use fetch.memory;
-use fetch.operation;
 use pki.cert;
 use A: std.allocator;
 use std.allocator.page;
 use std.chrono.time;
 use io_error: std.io.error;
 use std.io.lifecycle;
+use io_route:   std.io.route;
 use io_runtime: std.io.runtime;
 use std.memory.buffers;
 use net_async: std.net.async;
@@ -107,8 +106,7 @@ pub val SHUTDOWN:  Kind = 4;
 rec Channel {
     driver:           *net_async.Driver;
     socket:           *tcp.Stream;
-    operation:        operation.Operation;
-    context:          contexts.ConnectionContext;
+    binding:          io_route.Binding;
     owner:            ptr;
     notify:           NotifyFun;
     index:            usize;
@@ -256,7 +254,7 @@ fun lower_read(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
         ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_READ)};
     }
     ret net_async.submit_read(value.driver, scope, value.socket, buffer,
-        length, (?value.context)::usize);
+        length, io_route.context(?value.binding));
 }
 
 fun lower_write(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
@@ -267,7 +265,7 @@ fun lower_write(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
         ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_WRITE)};
     }
     ret net_async.submit_write(value.driver, scope, value.socket, buffer,
-        length, (?value.context)::usize);
+        length, io_route.context(?value.binding));
 }
 
 fun lower_shutdown(context: ptr, scope: *cancel.Scope,
@@ -278,7 +276,7 @@ fun lower_shutdown(context: ptr, scope: *cancel.Scope,
         ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_SHUTDOWN)};
     }
     ret net_async.submit_shutdown_write(value.driver, scope, value.socket,
-        (?value.context)::usize);
+        io_route.context(?value.binding));
 }
 
 fun lower_close(context: ptr, scope: *cancel.Scope,
@@ -289,7 +287,7 @@ fun lower_close(context: ptr, scope: *cancel.Scope,
         ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_CLOSE)};
     }
     ret net_async.submit_stream_close(value.driver, scope, value.socket,
-        lifecycle.EXPLICIT, (?value.context)::usize);
+        lifecycle.EXPLICIT, io_route.context(?value.binding));
 }
 
 fun overlaps(base: usize, size: usize, data: *u8, len: usize) bool {
@@ -539,15 +537,11 @@ pub fun begin(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
     if (handle.index == NO_SESSION) { ret FAILED; }
     val index: usize    = handle.index;
     val value: *Channel = ?channels[index];
-    value.driver = driver;
-    value.socket = socket;
-    value.owner  = owner;
-    value.notify = notify;
-    if (!operation.bind_operation(?value.operation, ?value.context,
-        (value)::ptr, settle, index)) {
-        release(handle);
-        ret FAILED;
-    }
+    value.driver  = driver;
+    value.socket  = socket;
+    value.owner   = owner;
+    value.notify  = notify;
+    value.binding = io_route.make((value)::ptr, settle, index);
     clear_session(index);
     var i: usize = 0;
     for (i < server_name.len) {
@@ -698,10 +692,10 @@ pub fun serve(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
     value.socket = socket;
     clear_session(index);
     var extra: tls_server.ExtraExtension;
-    extra.kind = 0;
-    extra.data = contracts.Bytes{data: nil, len: 0};
-    if (!operation.bind_operation(?value.operation, ?value.context, (value)::ptr, settle, index)
-        || !open_memory(index, (index::u64 << 32) | handle.generation::u64)
+    extra.kind    = 0;
+    extra.data    = contracts.Bytes{data: nil, len: 0};
+    value.binding = io_route.make((value)::ptr, settle, index);
+    if (!open_memory(index, (index::u64 << 32) | handle.generation::u64)
         || !tls_server.init(engine, configuration, lease(index), extra, 0)
         || !operation_ok(cancel.make_root(?sessions[index].root, opt[time.Instant].none{}))) { ret false; }
     sessions[index].root_live = true;
