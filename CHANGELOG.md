@@ -10,6 +10,10 @@
 - **Breaking:** `fetch.clock` keeps `instant`, `after`, `between_ns` and `UNBOUNDED_NS`. The rest is in `std.chrono.time` and `std.chrono.monotonic`.
 - std `^11.10.0`, crypto `^0.31.2`, tls `^0.21.0` and http `^0.32.0` are required. mach-http's parser keeps a head's lines in one storage, so a reader no longer has a line buffer beside it, and takes the same memory as before.
 
+### Fixed
+
+- `client.open_loop` opens a loop in memory that was used before (#23). It refused where the byte that marks a wake queue as made was not zero.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
