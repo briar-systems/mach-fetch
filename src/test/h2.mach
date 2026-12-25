@@ -1,0 +1,619 @@
+# the client over http/2, against mach-http's own engine as the other end
+#
+# both ends run on one runtime. the peers speak cleartext to a client that asks
+# for http/2 by name, which is what the client does with it whatever is
+# underneath. what TLS chooses is tested beside the client's other tests.
+
+#[testing]
+use fetch.client;
+#[testing]
+use fetch.client.connection;
+#[testing]
+use fetch.client.h2;
+#[testing]
+use tls_peer: fetch.client.peer;
+#[testing]
+use fetch.client.version;
+#[testing]
+use fetch.clock;
+#[testing]
+use http.core.field;
+#[testing]
+use http.core.method;
+#[testing]
+use engine_h2: http.h2.connection;
+#[testing]
+use A:         std.allocator;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.chrono.monotonic;
+#[testing]
+use std.chrono.time;
+#[testing]
+use io_error:   std.io.error;
+#[testing]
+use io_route:   std.io.route;
+#[testing]
+use io_runtime: std.io.runtime;
+#[testing]
+use std.io.wake;
+#[testing]
+use net_async: std.net.async;
+#[testing]
+use std.net.ip;
+#[testing]
+use std.net.tcp;
+#[testing]
+use std.sync.cancel;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
+#[testing]
+use std.types.error.err;
+#[testing]
+use std.types.option.opt;
+#[testing]
+use std.types.result.res;
+#[testing]
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+#[testing]
+use std.types.view;
+
+#[testing]
+val EXCHANGES: usize = 4;
+#[testing]
+val PEERS:     usize = 4;
+#[testing]
+val WINDOW:    usize = 8192;
+
+# one exchange with its storage
+#[testing]
+rec Slot {
+    request:  [4096]u8;
+    response: [8192]u8;
+    items:    [32]field.Field;
+    url:      [64]u8;
+    exchange: client.Exchange;
+}
+
+# a client, and the other end of each connection it makes, in their order
+# ---
+# most:   the streams a peer allows at once
+# secure: the client reaches its peers over TLS, and is not told what they speak
+#[testing]
+rec Bench {
+    pages:    A.Allocator;
+    runtime:  io_runtime.Runtime;
+    driver:   net_async.Driver;
+    wakes:    wake.Queue;
+    client:   client.Client;
+    slots:    [4]Slot;
+    server:   tcp.Listener;
+    endpoint: ip.Endpoint;
+    peers:    [4]h2.Peer;
+    count:    usize;
+    most:     u32;
+    secure:   bool;
+    scope:    cancel.Scope;
+    binding:  io_route.Binding;
+}
+
+#[testing]
+var bench: Bench;
+
+# a bench whose peers have TLS on them. there is one identity to a process, and
+# so one such peer
+#[testing]
+fun open_secure() bool {
+    if (!open(16) || !client.set_trust(?bench.client, tls_peer.trust())
+        || !client.route(?bench.client, view.view(tls_peer.HOST, 9),
+        client.secure_origin(bench.endpoint))) { ret false; }
+    bench.secure = true;
+    ret true;
+}
+
+#[testing]
+fun open(most: u32) bool {
+    bench.count  = 0;
+    bench.most   = most;
+    bench.secure = false;
+    page.make(?bench.pages);
+    val runtime: err[io_error.Error] = io_runtime.init(?bench.runtime, ?bench.pages, 64);
+    if (sel runtime.err) { ret false; }
+    val driver: err[io_error.Error] = net_async.init(?bench.driver, ?bench.runtime);
+    if (sel driver.err) { ret false; }
+    wake.init(?bench.wakes, ?bench.pages);
+    if (!client.make(?bench.client, client.literal_addresses())
+        || !client.attach(?bench.client, ?bench.driver, wake.waker(?bench.wakes, 0))) { ret false; }
+
+    var i: usize = 0;
+    for (i < EXCHANGES) {
+        val slot: *Slot = ?bench.slots[i];
+        if (!client.make_exchange(?slot.exchange, ?slot.request[0], 4096, ?slot.response[0],
+            WINDOW, ?slot.items[0], 32, field.limits(32, 8192, 128, 4096))) { ret false; }
+        i = i + 1;
+    }
+
+    val scoped: cancel.Operation = cancel.make_root(?bench.scope, opt[time.Instant].none{});
+    if (sel scoped.err) { ret false; }
+    val listening: res[tcp.Listener, io_error.Error] = net_async.listen(ip.endpoint(127, 0, 0, 1, 0), 8);
+    if (sel listening.err) { ret false; }
+    bench.server = listening.ok;
+    val bound: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?bench.server);
+    if (sel bound.err) { ret false; }
+    bench.endpoint = bound.ok;
+    ret true;
+}
+
+# a connection has come in
+#[testing]
+fun came_in(context: ptr, slot: usize, completion: io_runtime.Completion) {
+    var landed: io_runtime.Completion = completion;
+    val stream: opt[tcp.Stream]       = net_async.accepted(?landed);
+    if (sel stream.none) { ret; }
+    if (h2.peer_make(?bench.peers[bench.count], ?bench.driver, stream.some, bench.most,
+        bench.secure)) {
+        bench.count = bench.count + 1;
+    }
+}
+
+# take the client's next connection, while everything goes on
+#[testing]
+fun accept() bool {
+    val before: usize = bench.count;
+    bench.binding = io_route.make(nil, came_in, 0);
+    val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_accept(
+        ?bench.driver, ?bench.scope, ?bench.server, nil, io_route.context(?bench.binding));
+    if (sel submitted.err) { ret false; }
+    var rounds: usize = 0;
+    for (bench.count == before && rounds < 400) {
+        turn();
+        rounds = rounds + 1;
+    }
+    ret bench.count != before;
+}
+
+#[testing]
+fun turn() {
+    io_route.pump(?bench.runtime, 5);
+    var wakes: [4]wake.Wake;
+    for (wake.take(?bench.wakes, ?wakes[0], 4) != 0) {}
+    var i: usize = 0;
+    for (i < bench.count) {
+        h2.peer_step(?bench.peers[i]);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < EXCHANGES) {
+        client.poll(?bench.slots[i].exchange, clock.instant());
+        i = i + 1;
+    }
+}
+
+# begin a request to `path`
+#[testing]
+fun begin_with(index: usize, path: str, value: client.Request) bool {
+    val slot:   *Slot = ?bench.slots[index];
+    var prefix: str   = "http://127.0.0.1:";
+    if (bench.secure) { prefix = "https://peer.test"; }
+    var at: usize = 0;
+    for (prefix[at] != 0) {
+        slot.url[at] = prefix[at];
+        at           = at + 1;
+    }
+    var divisor: usize = 10000;
+    for (divisor != 0 && !bench.secure) {
+        slot.url[at] = '0' + (bench.endpoint.port::usize / divisor % 10)::u8;
+        divisor      = divisor / 10;
+        at           = at + 1;
+    }
+    var i: usize = 0;
+    for (path[i] != 0) {
+        slot.url[at] = path[i];
+        at           = at + 1;
+        i            = i + 1;
+    }
+    var request: client.Request = value;
+    request.url = view.view(?slot.url[0], at);
+    if (!bench.secure) { request.version = version.HTTP2; }
+    ret client.begin(?slot.exchange, ?bench.client, request, clock.instant()) == client.PENDING;
+}
+
+#[testing]
+fun begin(index: usize, path: str) bool {
+    ret begin_with(index, path, client.request(method.GET, view.view(nil, 0)));
+}
+
+#[testing]
+fun begin_streamed(index: usize, path: str) bool {
+    ret begin_with(index, path, client.request_streamed(method.GET, view.view(nil, 0)));
+}
+
+# turn until a peer has been asked for so many things
+#[testing]
+fun asked(peer: usize, count: usize) bool {
+    var rounds: usize = 0;
+    for (rounds < 400) {
+        if (peer < bench.count && bench.peers[peer].count >= count) { ret true; }
+        turn();
+        rounds = rounds + 1;
+    }
+    ret false;
+}
+
+#[testing]
+fun answer(peer: usize, index: usize, text: str) bool {
+    ret head(peer, index, "") && send(peer, index, text, true);
+}
+
+# send a head, once the one ahead of it has left
+#[testing]
+fun head(peer: usize, index: usize, length: str) bool {
+    var rounds: usize = 0;
+    for (rounds < 400) {
+        if (h2.peer_head(?bench.peers[peer], index, "200", length, false)) { ret true; }
+        turn();
+        rounds = rounds + 1;
+    }
+    ret false;
+}
+
+# send a piece of a body, once what is ahead of it has left
+#[testing]
+fun send(peer: usize, index: usize, text: str, end: bool) bool {
+    var rounds: usize = 0;
+    for (rounds < 400) {
+        if (h2.peer_data(?bench.peers[peer], index, text, str_len(text), end) == str_len(text)) { ret true; }
+        turn();
+        rounds = rounds + 1;
+    }
+    ret false;
+}
+
+#[testing]
+fun settle(index: usize) client.Status {
+    var rounds: usize         = 0;
+    var status: client.Status = client.poll(?bench.slots[index].exchange, clock.instant());
+    for (status == client.PENDING && rounds < 400) {
+        turn();
+        status = client.poll(?bench.slots[index].exchange, clock.instant());
+        rounds = rounds + 1;
+    }
+    ret status;
+}
+
+#[testing]
+fun answered(index: usize, text: str) bool {
+    if (settle(index) != client.OK) { ret false; }
+    val response: client.Response = client.response(?bench.slots[index].exchange);
+    ret response.status == 200 && response.version == version.HTTP2
+        && view.view_eq_str(response.body, text);
+}
+
+#[testing]
+fun next(index: usize, piece: *view.View) client.Status {
+    var rounds: usize         = 0;
+    var status: client.Status = client.body(?bench.slots[index].exchange, clock.instant(), piece);
+    for (status == client.PENDING && rounds < 400) {
+        turn();
+        status = client.body(?bench.slots[index].exchange, clock.instant(), piece);
+        rounds = rounds + 1;
+    }
+    ret status;
+}
+
+#[testing]
+fun finish(index: usize) bool {
+    ret client.finish(?bench.slots[index].exchange);
+}
+
+#[testing]
+fun connections() usize {
+    var count: usize                  = 0;
+    var value: *connection.Connection = bench.client.connections;
+    for (value != nil) {
+        count = count + 1;
+        value = value.next;
+    }
+    ret count;
+}
+
+# end everything, and hold both ends to having given everything back
+#[testing]
+fun done() bool {
+    var i: usize = 0;
+    for (i < EXCHANGES) {
+        client.finish(?bench.slots[i].exchange);
+        i = i + 1;
+    }
+    var rounds: usize = 0;
+    var all:    bool  = false;
+    for (!all && rounds < 400) {
+        turn();
+        all = client.shutdown(?bench.client) == client.OK;
+        i   = 0;
+        for (i < bench.count) {
+            h2.peer_close(?bench.peers[i]);
+            all = h2.peer_closed(?bench.peers[i]) && all;
+            i   = i + 1;
+        }
+        rounds = rounds + 1;
+    }
+    tcp.listener_close(?bench.server);
+    ret all;
+}
+
+test exchanges__share_a_connection {
+    if (!open(16) || !begin(0, "/a") || !begin(1, "/b") || !accept() || !asked(0, 2)) { ret 1; }
+    if (!view.view_eq_str(h2.peer_path(?bench.peers[0], 0), "/a")
+        || !view.view_eq_str(h2.peer_path(?bench.peers[0], 1), "/b")) { ret 2; }
+
+    # answered out of turn, each has its own
+    if (!answer(0, 1, "second") || !answered(1, "second"))        { ret 3; }
+    if (client.stage(?bench.slots[0].exchange) != client.READING) { ret 4; }
+    if (!answer(0, 0, "first") || !answered(0, "first"))          { ret 5; }
+
+    # and the connection is there for the next
+    finish(0);
+    if (!begin(0, "/c") || !asked(0, 3) || !answer(0, 2, "third") || !answered(0, "third")) { ret 6; }
+    if (connections() != 1)                                                                 { ret 7; }
+    if (!done())                                                                            { ret 8; }
+}
+
+test request__a_body_longer_than_the_window {
+    var body:  [200000]u8;
+    var value: client.Request = client.request(method.POST, view.view(nil, 0));
+    value.body = view.view(?body[0], 200000);
+    if (!open(16) || !begin_with(0, "/up", value) || !accept() || !asked(0, 1)) { ret 1; }
+    var rounds: usize = 0;
+    for (!bench.peers[0].asked[0].ended && rounds < 400) {
+        turn();
+        rounds = rounds + 1;
+    }
+    if (bench.peers[0].asked[0].body_bytes != 200000)    { ret 2; }
+    if (!answer(0, 0, "taken") || !answered(0, "taken")) { ret 3; }
+    if (!done())                                         { ret 4; }
+}
+
+test request__answered_before_it_is_all_sent {
+    var body:  [2000000]u8;
+    var value: client.Request = client.request(method.POST, view.view(nil, 0));
+    value.body = view.view(?body[0], 2000000);
+    if (!open(16) || !begin_with(0, "/up", value) || !accept() || !asked(0, 1)) { ret 1; }
+
+    # the peer has heard enough, and takes no more of it than that
+    if (!answer(0, 0, "enough") || !answered(0, "enough"))                               { ret 2; }
+    if (bench.peers[0].asked[0].body_bytes >= 2000000)                                   { ret 3; }
+    if (!begin(1, "/next") || !asked(0, 2) || !answer(0, 1, "on") || !answered(1, "on")) { ret 4; }
+    if (!done())                                                                         { ret 5; }
+}
+
+test response__a_head_request_has_a_length_and_no_body {
+    if (!open(16) || !begin_with(0, "/", client.request(method.HEAD, view.view(nil, 0)))
+        || !accept() || !asked(0, 1)) { ret 1; }
+    if (!h2.peer_head(?bench.peers[0], 0, "200", "123456", true) || !answered(0, "")) { ret 2; }
+    val fields: *field.Fields = client.response(?bench.slots[0].exchange).fields;
+    if (fields.len != 1 || !view.view_eq_str(fields.items[0].value, "123456")) { ret 3; }
+    if (!done())                                                               { ret 4; }
+}
+
+test tls__an_origin_that_offers_http2_is_spoken_to_over_it {
+    var body:  [200000]u8;
+    var value: client.Request = client.request(method.POST, view.view(nil, 0));
+    value.body = view.view(?body[0], 200000);
+
+    # the second waits for the first to learn what the origin speaks
+    if (!open_secure() || !begin_with(0, "/up", value) || !begin(1, "/b") || !accept()
+        || !asked(0, 2) || connections() != 1) { ret 1; }
+    var rounds: usize = 0;
+    for (!bench.peers[0].asked[0].ended && rounds < 400) {
+        turn();
+        rounds = rounds + 1;
+    }
+    if (bench.peers[0].asked[0].body_bytes != 200000)                                       { ret 2; }
+    if (!answer(0, 0, "a") || !answered(0, "a") || !answer(0, 1, "b") || !answered(1, "b")) { ret 3; }
+    if (!done())                                                                            { ret 4; }
+}
+
+test tls__an_origin_without_the_one_version_asked_for {
+    var value: client.Request = client.request(method.GET, view.view(nil, 0));
+    value.version = version.HTTP11;
+    if (!open_secure() || !begin_with(0, "/", value) || !accept())                                    { ret 1; }
+    if (settle(0) != client.FAILED || client.cause(?bench.slots[0].exchange) != client.CAUSE_VERSION) { ret 2; }
+    if (!done())                                                                                      { ret 3; }
+}
+
+# one byte of a long body, which repeats with no period a buffer size shares
+#[testing]
+fun long_byte(at: usize) u8 {
+    ret (at % 251)::u8;
+}
+
+test body__a_slow_reader_holds_back_its_own_stream {
+    var sent: [16384]u8;
+    if (!open(16) || !begin_streamed(0, "/slow") || !accept() || !asked(0, 1)
+        || !head(0, 0, "") || settle(0) != client.OK) { ret 1; }
+
+    # the peer sends for as long as it may, and nobody reads
+    var total:  usize = 0;
+    var rounds: usize = 0;
+    for (rounds < 200) {
+        var i: usize = 0;
+        for (i < 16384) {
+            sent[i] = long_byte(total + i);
+            i       = i + 1;
+        }
+        total = total + h2.peer_data(?bench.peers[0], 0, ?sent[0], 16384, false);
+        turn();
+        rounds = rounds + 1;
+    }
+    if (total != 524288) { ret 2; }
+
+    # which holds up nobody else
+    if (!begin(1, "/quick") || !asked(0, 2) || !answer(0, 1, "quick") || !answered(1, "quick")) { ret 3; }
+
+    # and what arrived is there in its order, with the rest behind it
+    var at:    usize = 0;
+    var piece: view.View;
+    for (at < 1000000) {
+        turn();
+        if (next(0, ?piece) != client.OK || piece.len > WINDOW) { ret 4; }
+        var i: usize = 0;
+        for (i < piece.len) {
+            if (piece.data[i] != long_byte(at + i)) { ret 5; }
+            i = i + 1;
+        }
+        at = at + piece.len;
+        i  = 0;
+        for (i < 16384) {
+            sent[i] = long_byte(total + i);
+            i       = i + 1;
+        }
+        if (total < 1000000) {
+            var length: usize = 1000000 - total;
+            if (length > 16384) { length = 16384; }
+            total = total + h2.peer_data(?bench.peers[0], 0, ?sent[0], length, length == 1000000 - total);
+        }
+    }
+    if (next(0, ?piece) != client.END || connections() != 1) { ret 6; }
+    if (!done())                                             { ret 7; }
+}
+
+test body__given_up_leaves_the_connection_to_the_others {
+    var piece: view.View;
+    if (!open(16) || !begin_streamed(0, "/events") || !begin(1, "/b") || !accept() || !asked(0, 2)
+        || !head(0, 0, "")
+        || !send(0, 0, "one", false)
+        || next(0, ?piece) != client.OK || !view.view_eq_str(piece, "one")) { ret 1; }
+    if (!finish(0) || !client.idle(?bench.slots[0].exchange)) { ret 2; }
+    var rounds: usize = 0;
+    for (!bench.peers[0].asked[0].reset && rounds < 400) {
+        turn();
+        rounds = rounds + 1;
+    }
+    if (!bench.peers[0].asked[0].reset)                  { ret 3; }
+    if (!answer(0, 1, "still") || !answered(1, "still")) { ret 4; }
+    if (connections() != 1 || !done())                   { ret 5; }
+}
+
+test goaway__what_was_not_taken_is_sent_again {
+    var post: client.Request = client.request(method.POST, view.view(nil, 0));
+    post.body = view.view("payload", 7);
+    if (!open(16) || !begin(0, "/taken") || !accept() || !asked(0, 1)) { ret 1; }
+
+    # the second leaves before the client can know the connection is ending. it
+    # is not safe to send twice, and the peer has said it was not taken once
+    if (!h2.peer_goaway(?bench.peers[0]) || !begin_with(1, "/late", post) || !accept()
+        || !asked(1, 1)) { ret 2; }
+    if (bench.peers[0].count != 1 || !view.view_eq_str(h2.peer_path(?bench.peers[1], 0), "/late")) { ret 3; }
+    if (!answer(1, 0, "second") || !answered(1, "second"))                                         { ret 4; }
+
+    # and the one that was taken is answered where it was
+    if (!answer(0, 0, "first") || !answered(0, "first")) { ret 5; }
+    if (!done())                                         { ret 6; }
+}
+
+test reset__a_refused_request_is_sent_again_a_few_times {
+    if (!open(16) || !begin(0, "/") || !accept()) { ret 1; }
+    var i: usize = 0;
+    for (i < 3) {
+        if (!asked(0, i + 1) || !h2.peer_reset(?bench.peers[0], i, engine_h2.H2_REFUSED_STREAM)) { ret 2; }
+        i = i + 1;
+    }
+    if (settle(0) != client.FAILED || client.cause(?bench.slots[0].exchange) != client.CAUSE_READ
+        || bench.peers[0].count != 3) { ret 3; }
+    if (!done()) { ret 4; }
+}
+
+test reset__any_other_is_final {
+    if (!open(16) || !begin(0, "/") || !accept() || !asked(0, 1)
+        || !h2.peer_reset(?bench.peers[0], 0, engine_h2.H2_INTERNAL_ERROR)) { ret 1; }
+    if (settle(0) != client.FAILED || client.cause(?bench.slots[0].exchange) != client.CAUSE_READ
+        || bench.peers[0].count != 1) { ret 2; }
+    finish(0);
+    if (!begin(0, "/again") || !asked(0, 2) || !answer(0, 1, "fine") || !answered(0, "fine")) { ret 3; }
+    if (!done())                                                                              { ret 4; }
+}
+
+test begin__past_the_peers_limit_goes_to_another_connection {
+    if (!open(1) || !begin(0, "/a") || !accept() || !asked(0, 1)) { ret 1; }
+    if (!begin(1, "/b") || !accept() || !asked(1, 1))             { ret 2; }
+    if (!answer(0, 0, "first") || !answered(0, "first")
+        || !answer(1, 0, "second") || !answered(1, "second")) { ret 3; }
+    if (!done()) { ret 4; }
+}
+
+test limits__are_the_requests {
+    var value: client.Request = client.request(method.GET, view.view(nil, 0));
+    value.max_response_bytes = 4;
+    if (!open(16) || !begin_with(0, "/", value) || !begin_with(1, "/", value) || !accept()
+        || !asked(0, 2)) { ret 1; }
+    # one says how long it is, and the other is found to be
+    if (!head(0, 0, "5") || !answer(0, 1, "12345"))                                                     { ret 2; }
+    if (settle(0) != client.FAILED || client.cause(?bench.slots[0].exchange) != client.CAUSE_TOO_LARGE) { ret 3; }
+    if (settle(1) != client.FAILED || client.cause(?bench.slots[1].exchange) != client.CAUSE_TOO_LARGE) { ret 4; }
+    finish(0);
+    if (!begin_with(0, "/", value) || !asked(0, 3) || !answer(0, 2, "1234") || !answered(0, "1234")) { ret 5; }
+    if (!done())                                                                                     { ret 6; }
+}
+
+test connection__lost_part_way_fails_what_it_carried {
+    var piece: view.View;
+    if (!open(16) || !begin_streamed(0, "/a") || !accept() || !asked(0, 1)
+        || !head(0, 0, "")
+        || !send(0, 0, "one", false)
+        || next(0, ?piece) != client.OK) { ret 1; }
+    h2.peer_close(?bench.peers[0]);
+    if (next(0, ?piece) != client.FAILED) { ret 2; }
+    finish(0);
+
+    # the next has a connection of its own
+    if (!begin(0, "/b") || !accept() || !asked(1, 1) || !answer(1, 0, "ok") || !answered(0, "ok")) { ret 3; }
+    if (!done())                                                                                   { ret 4; }
+}
+
+test connection__closed_while_kept_is_found_out_once {
+    if (!open(16) || !begin(0, "/a") || !accept() || !asked(0, 1) || !answer(0, 0, "a")
+        || !answered(0, "a")) { ret 1; }
+    finish(0);
+    h2.peer_close(?bench.peers[0]);
+    if (!begin(0, "/b") || !accept() || !asked(1, 1) || !answer(1, 0, "b") || !answered(0, "b")) { ret 2; }
+    if (!done())                                                                                 { ret 3; }
+}
+
+test timeout__ends_a_stream_and_a_silent_connection {
+    var value: client.Request = client.request(method.GET, view.view(nil, 0));
+    value.timeout_ns = 2000000000;
+    monotonic.freeze();
+    if (!open(16) || !begin_with(0, "/slow", value) || !begin(1, "/quick") || !accept()
+        || !asked(0, 2)) { ret 1; }
+    monotonic.skip_waits(true);
+    monotonic.wait_ms(1000);
+    monotonic.skip_waits(false);
+
+    # the peer still answers the others, so its connection stays
+    if (!answer(0, 1, "quick") || !answered(1, "quick")) { ret 2; }
+    monotonic.skip_waits(true);
+    monotonic.wait_ms(1500);
+    monotonic.skip_waits(false);
+    if (settle(0) != client.FAILED || client.cause(?bench.slots[0].exchange) != client.CAUSE_TIMEOUT) { ret 3; }
+    finish(0);
+    if (!begin_with(0, "/silent", value) || !asked(0, 3)) { ret 4; }
+
+    # one from which nothing has come since is not asked again
+    monotonic.skip_waits(true);
+    monotonic.wait_ms(2500);
+    monotonic.skip_waits(false);
+    if (settle(0) != client.FAILED || client.cause(?bench.slots[0].exchange) != client.CAUSE_TIMEOUT) { ret 5; }
+    finish(0);
+    if (!begin(0, "/b") || !accept() || !asked(1, 1) || !answer(1, 0, "b") || !answered(0, "b")) { ret 6; }
+    if (!done())                                                                                 { ret 7; }
+}

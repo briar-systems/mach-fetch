@@ -1,0 +1,856 @@
+# calls over http/2, many on one connection
+#
+# mach-http's engine is the protocol, and a session is its host: it lends the
+# engine its memory, moves its bytes through the pipe, and turns its events into
+# what happens to each call.
+#
+# body bytes go straight to the call that asked for them. the ones of a call
+# whose caller is slow stay in the engine, in memory that call's own window
+# bounds, and the engine reads on for the others. the connection's window holds
+# every stream's at once, so no caller ever stops another.
+#
+# the engine keeps no time. an exchange knows how long it will wait, and gives
+# its call up when it has.
+
+use fetch.client.call;
+use fetch.client.cause;
+#[testing]
+use fetch.client.origination;
+#[testing]
+use tls_peer: fetch.client.peer;
+use fetch.client.pipe;
+use fetch.client.wire;
+use fetch.clock;
+use fetch.memory;
+use http.core.field;
+use http.core.section;
+use http.core.transport;
+use engine_h2: http.h2.connection;
+use http.h2.hpack;
+use A: std.allocator;
+#[testing]
+use std.allocator.page;
+use std.chrono.time;
+use io_error:   std.io.error;
+use io_stream:  std.io.stream;
+use std_memory: std.memory;
+use std.memory.buffers;
+#[testing]
+use net_async: std.net.async;
+#[testing]
+use std.net.tcp;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+#[testing]
+use std.types.view;
+
+# the calls one connection carries at once, however many more its peer would take
+pub val MAX_CALLS: usize = 32;
+# how much of one response may arrive before its caller asks for it
+val STREAM_WINDOW: usize = 524288;
+val WINDOW:        usize = MAX_CALLS * STREAM_WINDOW;
+
+val FRAME_BYTES: usize = 16384;
+val READ_BYTES:  usize = 16384;
+# the most one write carries, once a body fills them
+val BATCH_BYTES:   usize = 65536;
+val CONTROL_SLOTS: usize = 16;
+val TABLE_ENTRIES: usize = 128;
+val TABLE_BYTES:   usize = 4096;
+# the room a stream has for a head at first. a longer one borrows more
+val HEAD_FIELDS:   usize = 32;
+val HEAD_BYTES:    usize = 4096;
+val ENCODED_BYTES: usize = 4096;
+val INITIAL_CALLS: usize = 4;
+# a read, a write and a close
+val TRANSPORT_SLOTS: usize = 3;
+
+fun operation_ok(outcome: cancel.Operation) bool {
+    ret sel outcome.ok;
+}
+
+# ---
+# engine:      the protocol
+# channel:     what the engine reads and writes through, which is `line`
+# slots:       its operations
+# line:        the connection's bytes
+# calls:       the connection's calls, each on a stream of its own
+# read_token:  names the read the engine waits on
+# write_token: names the write
+# close_token: names the close, which nothing is waited for
+# close_due:   the engine closed its transport, and is still to be told it is
+# operations:  the scope of the engine's reads and writes
+# control:     the scope of its close
+# over:        the connection carries nothing more
+# spent:       it takes no more calls
+# heard_at:    when the peer last sent anything
+# pool, account, source, borrower: the memory the engine borrows
+pub rec Session {
+    engine:      engine_h2.Engine;
+    channel:     transport.Transport;
+    slots:       [TRANSPORT_SLOTS]transport.Slot;
+    line:        *pipe.Pipe;
+    calls:       *call.List;
+    read_token:  transport.Token;
+    write_token: transport.Token;
+    close_token: transport.Token;
+    close_due:   bool;
+    operations:  cancel.Scope;
+    control:     cancel.Scope;
+    over:        bool;
+    spent:       bool;
+    heard_at:    time.Instant;
+
+    pool:     memory.Memory;
+    borrower: memory.Borrower;
+    account:  buffers.Account;
+    source:   buffers.Source;
+
+    read_buffer:      [READ_BYTES]u8;
+    controls:         [CONTROL_SLOTS]engine_h2.Control;
+    inbound_entries:  [TABLE_ENTRIES]hpack.Entry;
+    inbound_storage:  [TABLE_BYTES]u8;
+    outbound_entries: [TABLE_ENTRIES]hpack.Entry;
+    outbound_storage: [TABLE_BYTES]u8;
+    refused_encoded:  [ENCODED_BYTES]u8;
+    refused_fields:   [HEAD_FIELDS]field.Field;
+    refused_strings:  [HEAD_BYTES]u8;
+    refused_pending:  [HEAD_FIELDS]hpack.Entry;
+}
+
+fun config() engine_h2.Config {
+    var value:  engine_h2.Config = engine_h2.config_default();
+    val listed: usize            = wire.MAX_HEAD_BYTES + 32 * (wire.STREAM_FIELDS + 1);
+    value.hpack = hpack.Limits{
+        max_dynamic_table_bytes: TABLE_BYTES,
+        max_header_list_bytes:   listed,
+        max_header_count:        wire.STREAM_FIELDS,
+        max_string_bytes:        wire.MAX_HEAD_BYTES,
+        max_encoded_block_bytes: section.encoded_bytes(2 * listed),
+    };
+    value.outbound_hpack               = value.hpack;
+    value.local.header_table_size      = TABLE_BYTES::u32;
+    value.local.enable_push            = 0;
+    value.local.max_concurrent_streams = 0;
+    value.local.initial_window_size    = STREAM_WINDOW::u32;
+    value.local.max_frame_size         = FRAME_BYTES::u32;
+    value.local.max_header_list_size   = listed::u32;
+    value.max_streams                  = MAX_CALLS;
+    value.max_frame_payload            = FRAME_BYTES;
+    value.connection_window_size       = WINDOW::u32;
+    value.write_bytes                  = FRAME_BYTES + 9;
+    value.batch_bytes                  = BATCH_BYTES;
+    value.frame_payload_bytes          = FRAME_BYTES;
+    value.initial_streams              = INITIAL_CALLS;
+    value.first_header_count           = HEAD_FIELDS;
+    value.first_header_bytes           = HEAD_BYTES;
+    value.stream_lane                  = memory.LANE_REQUEST;
+    value.connection_lane              = memory.LANE_IO;
+    value.data_lane                    = memory.LANE_RECEIVE;
+    value.header_timeout_ns            = clock.UNBOUNDED_NS;
+    value.request_timeout_ns           = clock.UNBOUNDED_NS;
+    value.idle_timeout_ns              = clock.UNBOUNDED_NS;
+    value.write_timeout_ns             = clock.UNBOUNDED_NS;
+    value.total_timeout_ns             = clock.UNBOUNDED_NS;
+    ret value;
+}
+
+# the pool every buffer of the engine comes from, which has to hold what its
+# config lets it borrow at once
+fun open_memory(session: *Session, heap: *A.Allocator, configured: engine_h2.Config) bool {
+    var measured: buffers.Source = memory.measurement_source();
+    var budgets:  memory.Budgets = memory.no_budgets();
+    val heads:    usize          = engine_h2.stream_footprint(?measured, configured)
+        + engine_h2.wide_footprint(?measured, configured);
+    budgets.lanes[memory.LANE_IO::usize]      = engine_h2.connection_footprint(?measured, configured);
+    budgets.lanes[memory.LANE_REQUEST::usize] = MAX_CALLS * heads;
+    budgets.lanes[memory.LANE_RECEIVE::usize] = WINDOW + WINDOW / 4;
+
+    val total: usize = budgets.lanes[memory.LANE_IO::usize]
+        + budgets.lanes[memory.LANE_REQUEST::usize]
+        + budgets.lanes[memory.LANE_RECEIVE::usize];
+    if (!memory.make(?session.pool, 2 * total, heap)) { ret false; }
+    memory.borrower(?session.borrower, ?session.pool, 1, 0, budgets);
+    session.source = memory.borrowed_source(?session.borrower);
+    ret memory.open(?session.borrower, ?session.account);
+}
+
+fun close_memory(session: *Session) bool {
+    if (session.account.open && !memory.close(?session.pool, ?session.account)) { ret false; }
+    ret !session.pool.made || memory.destroy(?session.pool);
+}
+
+# open a session on a connected pipe
+# ---
+# heap:  where its memory comes from
+# line:  the connection, which stays where it is until `end`
+# calls: the calls it carries, likewise
+# now:   the time
+# ret:   the session, or nil when there is no memory for one
+pub fun open(heap: *A.Allocator, line: *pipe.Pipe, calls: *call.List, now: time.Instant) *Session {
+    ret open_as(engine_h2.CLIENT, config(), heap, line, calls, now);
+}
+
+fun open_as(role: engine_h2.Role, configured: engine_h2.Config, heap: *A.Allocator,
+    line: *pipe.Pipe, calls: *call.List, now: time.Instant) *Session {
+    val made: res[*Session, A.Error] = A.allocate[Session](heap, 1);
+    if (sel made.err) { ret nil; }
+    val session: *Session = made.ok;
+    std_memory.raw_zero((session)::ptr, $size_of(Session));
+    session.line     = line;
+    session.calls    = calls;
+    session.heard_at = now;
+
+    if (!operation_ok(cancel.make_root(?session.operations, opt[time.Instant].none{}))
+        || !operation_ok(cancel.make_root(?session.control, opt[time.Instant].none{}))
+        || !open_memory(session, heap, configured)
+        || !transport.init(?session.channel, adapter(session), ?session.operations,
+        ?session.control, ?session.slots[0], TRANSPORT_SLOTS)
+        || !engine_h2.init(?session.engine, role, ?session.channel,
+        ?session.operations, ?session.source, ?session.account,
+        ?session.read_buffer[0], READ_BYTES, ?session.controls[0], CONTROL_SLOTS,
+        ?session.inbound_entries[0], TABLE_ENTRIES, ?session.inbound_storage[0], TABLE_BYTES,
+        ?session.outbound_entries[0], TABLE_ENTRIES, ?session.outbound_storage[0], TABLE_BYTES,
+        refused_memory(session), configured, now)) {
+        discard(session, heap);
+        ret nil;
+    }
+    ret session;
+}
+
+fun refused_memory(session: *Session) engine_h2.StreamMemory {
+    var value: engine_h2.StreamMemory;
+    value.encoded          = ?session.refused_encoded[0];
+    value.encoded_capacity = ENCODED_BYTES;
+    value.fields           = ?session.refused_fields[0];
+    value.field_capacity   = HEAD_FIELDS;
+    value.strings          = ?session.refused_strings[0];
+    value.string_capacity  = HEAD_BYTES;
+    value.pending          = ?session.refused_pending[0];
+    value.pending_capacity = HEAD_FIELDS;
+    ret value;
+}
+
+# give a session's memory back, its engine released or never begun
+fun discard(session: *Session, heap: *A.Allocator) bool {
+    if (!close_memory(session)) { ret false; }
+    cancel.dnit(?session.operations);
+    cancel.dnit(?session.control);
+    A.deallocate[Session](heap, session, 1);
+    ret true;
+}
+
+# the engine's transport is the pipe. a step is submitted here, and `settle`
+# tells the engine what it came to
+
+fun refuse(operation: io_error.Operation) res[bool, io_error.Error] {
+    ret res[bool, io_error.Error].err{io_error.make(io_error.CLOSED, operation)};
+}
+
+fun lower_read(context: ptr, token: transport.Token, scope: *cancel.Scope,
+    buffer: *u8, length: usize) res[bool, io_error.Error] {
+    val session: *Session = context::*Session;
+    if (!pipe.read(session.line, buffer, length)) { ret refuse(io_error.OP_READ); }
+    session.read_token = token;
+    ret res[bool, io_error.Error].ok{true};
+}
+
+fun lower_write(context: ptr, token: transport.Token, scope: *cancel.Scope,
+    buffer: *u8, length: usize) res[bool, io_error.Error] {
+    val session: *Session = context::*Session;
+    if (!pipe.write(session.line, buffer, length)) { ret refuse(io_error.OP_WRITE); }
+    session.write_token = token;
+    ret res[bool, io_error.Error].ok{true};
+}
+
+# the connection closes its own pipe, so the engine's close is over at once
+fun lower_close(context: ptr, token: transport.Token,
+    scope: *cancel.Scope) res[bool, io_error.Error] {
+    val session: *Session = context::*Session;
+    session.close_token = token;
+    session.close_due   = true;
+    ret res[bool, io_error.Error].ok{true};
+}
+
+fun lower_none(context: ptr, token: transport.Token,
+    scope: *cancel.Scope) res[bool, io_error.Error] {
+    ret refuse(io_error.OP_SHUTDOWN);
+}
+
+fun lower_file(context: ptr, token: transport.Token, scope: *cancel.Scope,
+    file: io_stream.File, offset: u64, length: usize) res[bool, io_error.Error] {
+    ret refuse(io_error.OP_WRITE);
+}
+
+fun adapter(session: *Session) transport.Adapter {
+    var security: transport.Security = transport.PLAINTEXT;
+    if (session.line.secured) { security = transport.SECURED; }
+    ret transport.Adapter{
+        runtime:               session.line.driver.core.runtime,
+        context:               (session)::ptr,
+        security:              security,
+        submit_read:           lower_read,
+        submit_readable:       lower_none,
+        submit_write:          lower_write,
+        submit_shutdown_write: lower_none,
+        submit_close:          lower_close,
+        submit_file:           lower_file,
+    };
+}
+
+# whether another call may begin on the connection, as far as is known here. its
+# peer's limit is met in `start`
+pub fun usable(session: *Session) bool {
+    ret !session.over && !session.spent && !session.engine.goaway_received;
+}
+
+# give a call a stream
+# ---
+# session: the session
+# value:   the call, one of the connection's, nothing of it sent
+# ret:     false when the connection has no place for it
+pub fun start(session: *Session, value: *call.Call) bool {
+    if (!usable(session)) { ret false; }
+    val id: u32 = engine_h2.open_local(?session.engine, nil);
+    if (id == engine_h2.NO_STREAM) { ret false; }
+    value.stream     = id::u64;
+    value.generation = engine_h2.stream_for(?session.engine, id).generation;
+    value.state      = call.WRITING;
+    ret true;
+}
+
+fun call_for(session: *Session, id: u32) *call.Call {
+    var value: *call.Call = session.calls.first;
+    for (value != nil && value.stream != id::u64) { value = value.next; }
+    ret value;
+}
+
+# what a call has sent, counted in its body, once its head has gone
+fun body_sent(value: *call.Call) usize {
+    ret value.sent - 1;
+}
+
+# send what the calls have ready and the windows let through
+fun send(session: *Session, now: time.Instant) {
+    var value: *call.Call = session.calls.first;
+    for (value != nil) {
+        if (value.state == call.WRITING && value.sent == 0
+            && value.stream != call.NO_STREAM) { send_head(session, value, now); }
+        value = value.next;
+    }
+
+    for {
+        val id: u32 = engine_h2.writable_stream(?session.engine);
+        if (id == engine_h2.NO_STREAM) { ret; }
+        value = call_for(session, id);
+        if (value == nil || value.state != call.WRITING) {
+            engine_h2.set_writable(?session.engine, id, false, now);
+            cnt;
+        }
+        val at:    usize           = body_sent(value);
+        val offer: engine_h2.Offer = engine_h2.offer_data(?session.engine, id,
+            ?value.body.data[at], value.body.len - at, true, now);
+        if (offer.status == engine_h2.OFFER_BLOCKED) { ret; }
+        if (offer.status == engine_h2.OFFER_ERROR) {
+            give_up(session, value, cause.WRITE);
+            cnt;
+        }
+        value.sent = value.sent + offer.consumed;
+        call.progress(value, now);
+        if (offer.status == engine_h2.OFFER_DONE) { sent_all(session, value); }
+    }
+}
+
+# the head goes out whole. a blocked one waits for the one before it to leave
+fun send_head(session: *Session, value: *call.Call, now: time.Instant) {
+    var fields: wire.Section;
+    var items:  [wire.STREAM_FIELDS]field.Field;
+    if (!wire.compose(?fields, value.method, value.target, value.headers,
+        value.header_count, value.body, value.user_agent)) {
+        give_up(session, value, cause.REQUEST);
+        ret;
+    }
+    val count: usize           = wire.stream_head(?fields, value.method, value.target, ?items[0]);
+    val bare:  bool            = value.body.len == 0;
+    val offer: engine_h2.Offer = engine_h2.send_headers(?session.engine,
+        value.stream::u32, ?items[0], count, bare, true);
+    if (offer.status == engine_h2.OFFER_BLOCKED) { ret; }
+    if (offer.status == engine_h2.OFFER_ERROR) {
+        give_up(session, value, cause.REQUEST);
+        ret;
+    }
+
+    value.sent = 1;
+    call.progress(value, now);
+    if (bare) { sent_all(session, value); }
+    or        { engine_h2.set_writable(?session.engine, value.stream::u32, true, now); }
+}
+
+# the request has left. a response may have begun before it had, and a streamed
+# one then waits for its caller
+fun sent_all(session: *Session, value: *call.Call) {
+    if (value.streamed && call.headed(value)) {
+        value.state = call.HELD;
+        ret;
+    }
+    value.state = call.READING;
+}
+
+# let a call's stream go, telling the peer when it is not done with it
+fun release_stream(session: *Session, value: *call.Call) {
+    if (value.stream == call.NO_STREAM) { ret; }
+    val id: u32 = value.stream::u32;
+    engine_h2.cancel_stream(?session.engine, id, engine_h2.H2_CANCEL);
+    engine_h2.release_stream(?session.engine, id, value.generation, value.progressed_at);
+    value.stream = call.NO_STREAM;
+}
+
+fun give_up(session: *Session, value: *call.Call, why: cause.Cause) {
+    release_stream(session, value);
+    call.fail(value, why);
+}
+
+# end a call at the end of its response, which may come before the request is all
+# sent. the peer needs no more of it then
+fun finish_at_end(session: *Session, value: *call.Call) {
+    if (!value.ended || engine_h2.arrived_data(?session.engine, value.stream::u32) != 0) { ret; }
+    release_stream(session, value);
+    call.complete(value);
+}
+
+# move what has arrived for a call into its buffer, as far as it may be written:
+# never while its caller holds a piece of it or has not asked for the next
+fun deliver(session: *Session, value: *call.Call) {
+    if (value.lent || !call.headed(value)
+        || (value.state != call.READING && value.state != call.WRITING)) { ret; }
+    val id:   u32   = value.stream::u32;
+    val room: usize = call.allowance(value);
+    if (room != 0) {
+        call.arrived(value, engine_h2.read_data(?session.engine, id, call.space(value), room));
+    }
+
+    # a stream's caller takes what fills the buffer. a whole response has nobody
+    # to, and no response may be larger than its limit
+    if (engine_h2.arrived_data(?session.engine, id) != 0
+        && (!value.streamed || value.body_bytes == value.max_body)) {
+        give_up(session, value, cause.TOO_LARGE);
+        ret;
+    }
+    call.hold(value, false);
+    finish_at_end(session, value);
+}
+
+# hand a call the next of its response, now that its caller has room for it
+pub fun pull(session: *Session, value: *call.Call) {
+    if (value.state == call.HELD)       { value.state = call.READING; }
+    if (value.stream != call.NO_STREAM) { deliver(session, value); }
+}
+
+# give a call up part way. its stream is reset and the connection goes on
+pub fun drop(session: *Session, value: *call.Call) {
+    release_stream(session, value);
+}
+
+fun settle(session: *Session, step: pipe.Step, now: time.Instant) bool {
+    var event: engine_h2.Event;
+    if (!complete(session, step, now, ?event)) { ret false; }
+    apply(session, event, now);
+    ret true;
+}
+
+# tell the engine what a step of the pipe came to, once it has landed
+fun complete(session: *Session, step: pipe.Step, now: time.Instant,
+    event: *engine_h2.Event) bool {
+    var landed: pipe.Outcome;
+    if (!pipe.take(session.line, step, ?landed)) { ret false; }
+    var token: transport.Token    = session.write_token;
+    var kind:  transport.Kind     = transport.WRITE;
+    var about: io_error.Operation = io_error.OP_WRITE;
+    if (step == pipe.READ) {
+        token = session.read_token;
+        kind  = transport.READ;
+        about = io_error.OP_READ;
+        if (landed.bytes != 0) { session.heard_at = now; }
+    }
+    var done: transport.Completion = transport.completed(token, kind, landed.bytes);
+    if (landed.lost != cause.NONE) {
+        done = transport.failed(token, kind, landed.bytes, io_error.make(io_error.CLOSED, about));
+    }
+    or (landed.end) { done = transport.end(token, landed.bytes); }
+    @event = engine_h2.complete_io(?session.engine, ?done, now);
+    ret true;
+}
+
+# take all that has landed and send all that can be sent, until the connection
+# waits on its peer
+pub fun advance(session: *Session, now: time.Instant) {
+    var moved: bool = true;
+    for (moved && !session.over) {
+        moved = settle(session, pipe.READ, now);
+        moved = settle(session, pipe.WRITE, now) || moved;
+        for (!session.over && apply(session, engine_h2.process(?session.engine, now), now)) {
+            moved = true;
+        }
+        if (session.over) { ret; }
+        send(session, now);
+        moved = engine_h2.submit_write(?session.engine, now) || moved;
+        moved = engine_h2.submit_read(?session.engine) || moved;
+    }
+}
+
+# turn one event into what happens to its call
+# ---
+# ret: whether the engine may have another
+fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) bool {
+    if (event.kind == engine_h2.EVENT_NONE || event.kind == engine_h2.EVENT_NEED_READ
+        || event.kind == engine_h2.EVENT_BLOCKED
+        || event.kind == engine_h2.EVENT_MEMORY_BLOCKED) { ret false; }
+    if (event.kind == engine_h2.EVENT_PEER_CLOSED || event.kind == engine_h2.EVENT_CLOSED
+        || event.kind == engine_h2.EVENT_ERROR || event.kind == engine_h2.EVENT_TIMED_OUT
+        || event.kind == engine_h2.EVENT_CANCELLED) {
+        lose(session);
+        ret false;
+    }
+    if (event.stream_id == engine_h2.NO_STREAM) { ret true; }
+
+    val value: *call.Call = call_for(session, event.stream_id);
+    if (value == nil) {
+        abandon(session, event, now);
+        ret true;
+    }
+    call.progress(value, now);
+    if (event.kind == engine_h2.EVENT_DATA)             { ret take_data(session, value, event); }
+    if (event.kind == engine_h2.EVENT_RESPONSE_HEADERS) { take_head(session, value, event); }
+    or (event.kind == engine_h2.EVENT_INFORMATIONAL) {
+        engine_h2.release_event(?session.engine, event.stream_id, event.generation);
+    }
+    or (event.kind == engine_h2.EVENT_TRAILERS) {
+        engine_h2.release_event(?session.engine, event.stream_id, event.generation);
+        value.ended = true;
+        deliver(session, value);
+    }
+    or (event.kind == engine_h2.EVENT_STREAM_END) {
+        value.ended = true;
+        deliver(session, value);
+    }
+    or (event.kind == engine_h2.EVENT_STREAM_RETRY) {
+        value.unprocessed = true;
+        give_up(session, value, cause.READ);
+    }
+    or (event.kind == engine_h2.EVENT_STREAM_RESET || event.kind == engine_h2.EVENT_STREAM_ERROR) {
+        take_reset(session, value, event);
+    }
+    ret true;
+}
+
+# an event of a stream nothing here is waiting for any more
+fun abandon(session: *Session, event: engine_h2.Event, now: time.Instant) {
+    if (event.kind == engine_h2.EVENT_DATA) {
+        engine_h2.skip_data(?session.engine, event.stream_id);
+    }
+    or { engine_h2.release_event(?session.engine, event.stream_id, event.generation); }
+    engine_h2.cancel_stream(?session.engine, event.stream_id, engine_h2.H2_CANCEL);
+    engine_h2.release_stream(?session.engine, event.stream_id, event.generation, now);
+}
+
+fun take_head(session: *Session, value: *call.Call, event: engine_h2.Event) {
+    val head: engine_h2.HeaderBlock = event.headers;
+    var why:  cause.Cause           = call.answer(value, head.status,
+        ?head.fields[head.regular_offset], head.count - head.regular_offset);
+    engine_h2.release_event(?session.engine, event.stream_id, event.generation);
+    if (event.end_stream)                                                { value.ended = true; }
+    or (head.has_content_length && head.content_length > value.max_body) { why = cause.TOO_LARGE; }
+    if (why != cause.NONE) {
+        give_up(session, value, why);
+        ret;
+    }
+    call.hold(value, true);
+    finish_at_end(session, value);
+}
+
+# body bytes go to a call that asked for them and otherwise wait with their
+# stream
+# ---
+# ret: false when there is no memory for them to, and the engine reads nothing
+#      more until their caller has taken them
+fun take_data(session: *Session, value: *call.Call, event: engine_h2.Event) bool {
+    if (event.end_stream) { value.ended = true; }
+    deliver(session, value);
+    if (value.stream == call.NO_STREAM || !holding(session, event.stream_id)) { ret true; }
+    ret engine_h2.keep_data(?session.engine, event.stream_id);
+}
+
+# whether the engine still holds the frame it reported for a stream
+fun holding(session: *Session, id: u32) bool {
+    ret session.engine.held && session.engine.held_stream == id;
+}
+
+fun take_reset(session: *Session, value: *call.Call, event: engine_h2.Event) {
+    # a peer that has answered in full may refuse the rest of the request
+    # (rfc 9113 section 8.1)
+    if (value.ended) {
+        if (value.state == call.WRITING) { sent_all(session, value); }
+        deliver(session, value);
+        ret;
+    }
+    if (event.kind == engine_h2.EVENT_STREAM_RESET) {
+        value.unprocessed = event.code == engine_h2.H2_REFUSED_STREAM;
+        if (event.code == engine_h2.H2_HTTP_1_1_REQUIRED) { give_up(session, value, cause.VERSION); }
+        or                                                { give_up(session, value, cause.READ); }
+        ret;
+    }
+    # the engine refused what the peer sent, a head too long among it
+    if (event.code == engine_h2.H2_ENHANCE_YOUR_CALM) { give_up(session, value, cause.TOO_LARGE); }
+    or                                                { give_up(session, value, cause.PROTOCOL); }
+}
+
+# the connection is lost, and with it every call still owed something by the peer.
+# one whose response has arrived in full has only its caller to wait for
+fun lose(session: *Session) {
+    if (session.over) { ret; }
+    session.over = true;
+    var why: cause.Cause = cause.PROTOCOL;
+    if (session.engine.error == engine_h2.ERROR_TRANSPORT) { why = cause.READ; }
+    var value: *call.Call = session.calls.first;
+    for (value != nil) {
+        if (call.in_flight(value) && !value.ended) { give_up(session, value, why); }
+        value = value.next;
+    }
+}
+
+# release a session whose connection is closing, and every call let go of
+# ---
+# session: the session, given back once this answers true
+# heap:    where its memory came from
+# now:     the time
+# ret:     false while the engine still waits on the pipe
+pub fun end(session: *Session, heap: *A.Allocator, now: time.Instant) bool {
+    session.over = true;
+    for (settle(session, pipe.READ, now) || settle(session, pipe.WRITE, now)) {}
+    if (!pipe.quiet(session.line)) { ret false; }
+
+    cancel.cancel(?session.operations);
+    engine_h2.tick(?session.engine, now);
+    if (session.close_due) {
+        session.close_due = false;
+        var done: transport.Completion = transport.completed(session.close_token, transport.CLOSE, 0);
+        engine_h2.complete_io(?session.engine, ?done, now);
+    }
+    if (session.engine.held) { engine_h2.skip_data(?session.engine, session.engine.held_stream); }
+    ret engine_h2.destroy(?session.engine) && discard(session, heap);
+}
+
+# a request the peer in a test has been sent
+# ---
+# stream:     its stream
+# generation: that stream's
+# path:       its path
+# path_len:   how long that is
+# body_bytes: how much of its body has arrived
+# ended:      all of it has
+# reset:      the client gave it up
+#[testing]
+pub rec Asked {
+    stream:     u32;
+    generation: u64;
+    path:       [64]u8;
+    path_len:   usize;
+    body_bytes: usize;
+    ended:      bool;
+    reset:      bool;
+}
+
+#[testing]
+pub val MAX_ASKED: usize = 16;
+
+# the other end of a connection, in the hands of a test
+# ---
+# line:    its bytes
+# session: the engine as a server
+# asked:   the requests that arrived, in their order
+# count:   how many
+# most:    the streams it lets the client have at once
+# over:    the connection has ended
+#[testing]
+pub rec Peer {
+    heap:    A.Allocator;
+    line:    pipe.Pipe;
+    calls:   call.List;
+    session: *Session;
+    asked:   [16]Asked;
+    count:   usize;
+    most:    u32;
+    over:    bool;
+}
+
+#[testing]
+fun peer_ignores(owner: ptr) {}
+
+# a peer on a socket the test accepted, already under the driver
+# ---
+# most:   the streams it lets the client have at once
+# secure: it has TLS on it, which takes http/2 alone
+#[testing]
+pub fun peer_make(peer: *Peer, driver: *net_async.Driver, stream: tcp.Stream, most: u32,
+    secure: bool) bool {
+    page.make(?peer.heap);
+    peer.count = 0;
+    peer.over  = false;
+    pipe.make(?peer.line, driver, (peer)::ptr, peer_ignores);
+    if (!pipe.adopt(?peer.line, stream)) { ret false; }
+    peer.session = nil;
+    peer.most    = most;
+    if (secure) { ret pipe.serve(?peer.line, origination.Offer{h2: true}); }
+    ret peer_open(peer);
+}
+
+#[testing]
+fun peer_open(peer: *Peer) bool {
+    var configured: engine_h2.Config = config();
+    configured.local.enable_push            = 0;
+    configured.local.max_concurrent_streams = peer.most;
+    peer.session                            = open_as(engine_h2.SERVER, configured, ?peer.heap, ?peer.line,
+        ?peer.calls, clock.instant());
+    ret peer.session != nil;
+}
+
+# take what the client has sent and send what is ready
+#[testing]
+pub fun peer_step(peer: *Peer) {
+    var shaken: pipe.Outcome;
+    if (peer.session == nil && !peer.line.closing && pipe.take(?peer.line, pipe.HANDSHAKE, ?shaken)
+        && shaken.lost == cause.NONE) { peer_open(peer); }
+    if (peer.session == nil || peer.over) { ret; }
+    val now:    time.Instant      = clock.instant();
+    val engine: *engine_h2.Engine = ?peer.session.engine;
+    var event:  engine_h2.Event;
+    var moved:  bool              = true;
+    for (moved) {
+        moved = false;
+        if (complete(peer.session, pipe.READ, now, ?event)) {
+            peer_take(peer, event);
+            moved = true;
+        }
+        if (complete(peer.session, pipe.WRITE, now, ?event)) { moved = true; }
+        for (peer_take(peer, engine_h2.process(engine, now))) { moved = true; }
+        if (peer.over) { ret; }
+        moved = engine_h2.submit_write(engine, now) || moved;
+        moved = engine_h2.submit_read(engine) || moved;
+    }
+}
+
+#[testing]
+fun peer_find(peer: *Peer, id: u32) *Asked {
+    var i: usize = 0;
+    for (i < peer.count) {
+        if (peer.asked[i].stream == id) { ret ?peer.asked[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+#[testing]
+fun peer_take(peer: *Peer, event: engine_h2.Event) bool {
+    val engine: *engine_h2.Engine = ?peer.session.engine;
+    if (event.kind == engine_h2.EVENT_PEER_CLOSED || event.kind == engine_h2.EVENT_ERROR
+        || event.kind == engine_h2.EVENT_CANCELLED) { peer.over = true; }
+    if (event.kind == engine_h2.EVENT_REQUEST_HEADERS && peer.count < MAX_ASKED) {
+        val fresh: *Asked = ?peer.asked[peer.count];
+        fresh.stream     = event.stream_id;
+        fresh.generation = event.generation;
+        fresh.path_len   = event.headers.path.len;
+        std_memory.raw_copy((?fresh.path[0])::ptr, event.headers.path.data::ptr, fresh.path_len);
+        fresh.body_bytes = 0;
+        fresh.ended      = event.end_stream;
+        fresh.reset      = false;
+        peer.count       = peer.count + 1;
+        # an engine with no service lends its header event until it is done with
+        engine.held      = false;
+        engine.held_kind = engine_h2.EVENT_NONE;
+        ret true;
+    }
+    val asked: *Asked = peer_find(peer, event.stream_id);
+    if (asked == nil) {
+        ret event.kind != engine_h2.EVENT_NONE && event.kind != engine_h2.EVENT_NEED_READ
+            && event.kind != engine_h2.EVENT_BLOCKED && !peer.over;
+    }
+    if (event.kind == engine_h2.EVENT_DATA) {
+        asked.body_bytes = asked.body_bytes + event.data_length;
+        engine_h2.skip_data(engine, event.stream_id);
+    }
+    if (event.kind == engine_h2.EVENT_STREAM_RESET) { asked.reset = true; }
+    if (event.end_stream)                           { asked.ended = true; }
+    ret true;
+}
+
+#[testing]
+pub fun peer_path(peer: *Peer, index: usize) view.View {
+    ret view.view(?peer.asked[index].path[0], peer.asked[index].path_len);
+}
+
+# answer a request with a head
+#[testing]
+pub fun peer_head(peer: *Peer, index: usize, status: str, length: str, end: bool) bool {
+    var items: [2]field.Field;
+    items[0] = field.Field{name: view.view(":status", 7), value: view.view(status, 3), sensitive: false};
+    items[1] = field.Field{name: view.view("content-length", 14),
+        value: view.view(length, str_len(length)), sensitive: false};
+    var count: usize = 2;
+    if (str_len(length) == 0) { count = 1; }
+    val offer: engine_h2.Offer = engine_h2.send_headers(?peer.session.engine,
+        peer.asked[index].stream, ?items[0], count, end, false);
+    ret offer.status == engine_h2.OFFER_OUTPUT || offer.status == engine_h2.OFFER_DONE;
+}
+
+# send what the windows allow of a body
+# ---
+# ret: how many bytes went
+#[testing]
+pub fun peer_data(peer: *Peer, index: usize, data: *u8, length: usize, end: bool) usize {
+    val id:     u32               = peer.asked[index].stream;
+    val engine: *engine_h2.Engine = ?peer.session.engine;
+    engine_h2.set_writable(engine, id, true, clock.instant());
+    if (engine_h2.writable_stream(engine) != id) { ret 0; }
+    val offer: engine_h2.Offer = engine_h2.offer_data(engine, id, data, length, end, clock.instant());
+    if (offer.status == engine_h2.OFFER_BLOCKED || offer.status == engine_h2.OFFER_ERROR) { ret 0; }
+    ret offer.consumed;
+}
+
+#[testing]
+pub fun peer_reset(peer: *Peer, index: usize, code: u32) bool {
+    ret engine_h2.cancel_stream(?peer.session.engine, peer.asked[index].stream, code);
+}
+
+# tell the client the connection ends, after the streams there are
+#[testing]
+pub fun peer_goaway(peer: *Peer) bool {
+    ret engine_h2.begin_graceful(?peer.session.engine)
+        && engine_h2.finish_graceful(?peer.session.engine);
+}
+
+# end the connection where it stands
+#[testing]
+pub fun peer_close(peer: *Peer) {
+    pipe.close(?peer.line);
+}
+
+# whether a closed peer has given everything back
+#[testing]
+pub fun peer_closed(peer: *Peer) bool {
+    if (peer.session != nil) {
+        if (!end(peer.session, ?peer.heap, clock.instant())) { ret false; }
+        peer.session = nil;
+    }
+    if (pipe.closed(?peer.line)) { ret true; }
+    if (peer.line.secured)       { tls_peer.stop(); }
+    ret false;
+}

@@ -1,4 +1,5 @@
-# the client: HTTP/1.1 requests over TCP, and over TLS for an https url
+# the client: one request and its response, over whichever version of HTTP the
+# origin speaks
 #
 # a client belongs to one thread, the one that waits on the runtime its driver
 # submits on. nothing here blocks that thread: resolving, connecting, the TLS
@@ -13,26 +14,40 @@
 # with mach-tls's `tls.cert.bundle`. without anchors an https request is
 # refused, never sent unverified.
 #
-# connections are kept per host after a response that delimits itself, and the
-# next exchange to that host reuses one rather than connecting again. a kept
-# connection the peer has since closed is found out by the exchange that reuses
-# it, which reconnects once when its request is safe to send twice.
+# the client owns connections, and an exchange borrows a place on one. over
+# HTTP/2 a connection has many places and over HTTP/1.1 it has one, which is the
+# only difference the version makes: the request, the response, its limits and
+# the causes of failure are the same. exchanges begun at once to an origin that
+# is not known yet wait for the first connection to it, since it may carry them
+# all. a connection without an exchange is kept for the next one to its origin.
+#
+# a kept connection the peer has since closed is found out by the exchange that
+# reuses it, which goes to another once when its request is safe to send twice.
+# one the peer says it never began on is sent again whatever it is.
 #
 # every response is read through one window, the exchange's response buffer. a
 # whole response is held there until its last byte has arrived, so it has to
-# fit. a streamed one is lent to the caller a piece at a time by `body`: the
-# socket is read only when the caller asks for bytes and holds none, so the
-# window is never written while the caller reads it, and a slow caller slows
-# the peer instead of filling memory.
+# fit. a streamed one is lent to the caller a piece at a time by `body`, and
+# nothing more is put there while the caller holds one, so the window is never
+# written while the caller reads it, and a slow caller slows the peer instead of
+# filling memory.
 #
 # `Loop` bundles a runtime, a driver, name resolution and a client for code
 # that has a thread of its own and nothing else to drive.
 
 use crypto.contracts;
+use calls:  fetch.client.call;
+use causes: fetch.client.cause;
+use fetch.client.connection;
 use fetch.client.names;
+#[testing]
 use fetch.client.origination;
+use fetch.client.origins;
 #[testing]
 use tls_peer: fetch.client.peer;
+#[testing]
+use fetch.client.pipe;
+use fetch.client.version;
 use fetch.client.wire;
 use fetch.clock;
 #[testing]
@@ -46,9 +61,7 @@ use std.allocator.page;
 #[testing]
 use std.chrono.monotonic;
 use std.chrono.time;
-use io_error:  std.io.error;
-use io_handle: std.io.handle;
-use std.io.lifecycle;
+use io_error:   std.io.error;
 use io_route:   std.io.route;
 use io_runtime: std.io.runtime;
 use std.io.wake;
@@ -60,6 +73,7 @@ use std.net.ip;
 use resolve_types: std.net.resolve.types;
 #[testing]
 use socket_api:    std.net.socket;
+#[testing]
 use std.net.tcp;
 use std.sync.cancel;
 #[testing]
@@ -76,16 +90,17 @@ use std.types.string.str_len;
 use std.types.view;
 use tls_error: tls.error;
 
+# how names become addresses, see `literal_addresses` and `system_addresses`
+fwd fetch.client.connection.Addresses;
+fwd fetch.client.connection.ResolveFun;
+
 fun operation_ok(outcome: cancel.Operation) bool {
     ret sel outcome.ok;
 }
 
-fun transition_ok(outcome: cancel.Transition) bool {
-    ret (sel outcome.ok) && outcome.ok;
-}
-
-pub val MAX_CONNECTIONS: usize = 4;
-pub val MAX_ROUTES:      usize = 4;
+# the connections kept without an exchange. past it the one unused longest closes
+pub val MAX_KEPT:   usize = 8;
+pub val MAX_ROUTES: usize = 4;
 # a kept connection older than this is closed rather than reused
 pub val IDLE_NS:            u64 = 30000000000;
 pub val DEFAULT_TIMEOUT_NS: u64 = 30000000000;
@@ -95,13 +110,8 @@ pub val DEFAULT_IDLE_TIMEOUT_NS: u64 = 60000000000;
 pub val MIN_TIMEOUT_NS: u64 = 1000000000;
 pub val USER_AGENT:     str = "mach-fetch";
 
-# the operations one connection has in flight, one slot each. the token context
-# a completion carries is its slot.
-val OP_CONNECT: usize = 0;
-val OP_WRITE:   usize = 1;
-val OP_READ:    usize = 2;
-val OP_CLOSE:   usize = 3;
-val OP_COUNT:   usize = 4;
+# how often a request its peer never began on is sent in all
+val MAX_ATTEMPTS: usize = 3;
 
 pub def Status: u8;
 pub val OK:      Status = 1;
@@ -124,48 +134,26 @@ pub val HANDSHAKING: Stage = 8;
 # a request accepted while the exchange's previous connection may still write
 # into its buffers
 pub val QUEUED: Stage = 9;
-# a streamed response waits on its caller, and nothing is read from the socket
+# a streamed response waits on its caller, and nothing is put in its buffer
 # until `body` asks for more
 pub val HELD: Stage = 10;
 
-# why an exchange failed. each is its own answer, so a caller can tell a peer
-# that was too slow from one that sent too much from one it must not trust.
-pub def Cause: u8;
-pub val CAUSE_NONE: Cause = 0;
-# the url's host did not resolve, or the url is not http or https
-pub val CAUSE_ADDRESS: Cause = 1;
-pub val CAUSE_CONNECT: Cause = 2;
-pub val CAUSE_WRITE:   Cause = 3;
-pub val CAUSE_READ:    Cause = 4;
-# the response was not http/1.1 the codec accepts
-pub val CAUSE_PROTOCOL: Cause = 5;
-# the response was larger than the request's limit, or a whole one than the
-# response buffer
-pub val CAUSE_TOO_LARGE: Cause = 6;
-# the exchange did not complete before its deadline, or its peer went silent
-# for the idle timeout
-pub val CAUSE_TIMEOUT: Cause = 7;
-# an https request on a client with no anchors to verify it against
-pub val CAUSE_TRUST: Cause = 9;
-# the TLS handshake failed for a reason other than the peer's certificate
-pub val CAUSE_HANDSHAKE: Cause = 10;
-# the peer's certificate chain did not verify against the anchors, or did not
-# name the host
-pub val CAUSE_UNTRUSTED: Cause = 11;
-# the request is not one the client sends: a field it owns, an invalid field,
-# a body on a get, or more than the request buffer holds
-pub val CAUSE_REQUEST: Cause = 12;
-# every connection, or every TLS session in the process, is in use
-pub val CAUSE_CAPACITY: Cause = 13;
-
-# resolution is a step, not a call, so an asynchronous resolver reports PENDING
-# until its own completion arrives without changing anything above it
-pub def ResolveFun: fun(ptr, view.View, u16, *ip.Endpoint) Status;
-
-pub rec Addresses {
-    ctx:     ptr;
-    resolve: ResolveFun;
-}
+# why an exchange failed, see `fetch.client.cause`
+pub def Cause: causes.Cause;
+pub val CAUSE_NONE:      Cause = causes.NONE;
+pub val CAUSE_ADDRESS:   Cause = causes.ADDRESS;
+pub val CAUSE_CONNECT:   Cause = causes.CONNECT;
+pub val CAUSE_WRITE:     Cause = causes.WRITE;
+pub val CAUSE_READ:      Cause = causes.READ;
+pub val CAUSE_PROTOCOL:  Cause = causes.PROTOCOL;
+pub val CAUSE_TOO_LARGE: Cause = causes.TOO_LARGE;
+pub val CAUSE_TIMEOUT:   Cause = causes.TIMEOUT;
+pub val CAUSE_TRUST:     Cause = causes.TRUST;
+pub val CAUSE_HANDSHAKE: Cause = causes.HANDSHAKE;
+pub val CAUSE_UNTRUSTED: Cause = causes.UNTRUSTED;
+pub val CAUSE_REQUEST:   Cause = causes.REQUEST;
+pub val CAUSE_CAPACITY:  Cause = causes.CAPACITY;
+pub val CAUSE_VERSION:   Cause = causes.VERSION;
 
 # one request. every view, and the headers, stay alive and unchanged until the
 # exchange carrying it completes. the client writes host, content-length and
@@ -183,13 +171,16 @@ pub rec Request {
     # whole response and no limit for a streamed one
     max_response_bytes: usize;
     # whether sending the request twice is harmless, which lets an exchange
-    # retry once on a fresh connection when a kept one turns out closed
+    # go to a fresh connection once when a kept one turns out closed
     replay_safe: bool;
     # how long the exchange may go without progress while it waits on the peer.
     # zero leaves it to timeout_ns alone
     idle_timeout_ns: u64;
     # the response is ready at its head, and `body` pulls the rest
     streamed: bool;
+    # the one version of HTTP to send it over, or version.ANY for whichever the
+    # origin speaks
+    version: version.Version;
 }
 
 # a request with the defaults: no headers or body, the default timeout, the
@@ -206,6 +197,7 @@ pub fun request(kind: method.Kind, url: view.View) Request {
     value.replay_safe        = method.is_idempotent(kind);
     value.idle_timeout_ns    = 0;
     value.streamed           = false;
+    value.version            = version.ANY;
     ret value;
 }
 
@@ -247,14 +239,16 @@ pub fun secret_header(output: *field.Field, name: view.View, prefix: view.View,
 # a response. it points into the exchange's buffers and is valid until the
 # exchange is finished.
 # ---
-# status: the final status
-# fields: its header fields
-# body:   the whole body, or of a streamed response the piece held in the
-#         response buffer, which `body` lends out
+# status:  the final status
+# fields:  its header fields
+# body:    the whole body, or of a streamed response the piece held in the
+#          response buffer, which `body` lends out
+# version: the version of HTTP it came over
 pub rec Response {
-    status: status.Status;
-    fields: *field.Fields;
-    body:   view.View;
+    status:  status.Status;
+    fields:  *field.Fields;
+    body:    view.View;
+    version: version.Version;
 }
 
 # where one host is actually reached.
@@ -301,100 +295,44 @@ rec Route {
     origin:   Origin;
 }
 
-def ConnectionState: u8;
-val FREE:    ConnectionState = 0;
-val BUSY:    ConnectionState = 1;
-val KEPT:    ConnectionState = 2;
-val CLOSING: ConnectionState = 3;
-
-rec Connection {
-    client: *Client;
-    state:  ConnectionState;
-    # the pool key: the url's host and port and whether it is https
-    host:     [wire.MAX_HOST_BYTES]u8;
-    host_len: usize;
-    port:     u16;
-    https:    bool;
-    # TLS is on the wire, which a cleartext route turns off for an https url
-    secured:     bool;
-    stream:      tcp.Stream;
-    stream_live: bool;
-    tls:         origination.Handle;
-    bindings:    [OP_COUNT]io_route.Binding;
-    outstanding: [OP_COUNT]bool;
-    scope:       cancel.Scope;
-    scope_live:  bool;
-    # the exchange using it, or the one whose buffers a closing connection may
-    # still write into
-    exchange: *Exchange;
-    kept_at:  time.Instant;
-    # exchanges completed on it
-    served: usize;
-}
-
 pub rec Client {
-    driver:      *net_async.Driver;
-    plane:       wake.Waker;
-    addresses:   Addresses;
-    trust:       *cert.TrustStore;
+    shared:      connection.Shared;
+    connections: *connection.Connection;
     user_agent:  view.View;
     routes:      [MAX_ROUTES]Route;
     route_count: usize;
-    connections: [MAX_CONNECTIONS]Connection;
     attached:    bool;
     live:        bool;
 }
 
+# whether an exchange has a request, and whether that has begun
+def Standing: u8;
+val EMPTY:     Standing = 0;
+val HELD_BACK: Standing = 1;
+val BEGUN:     Standing = 2;
+
+# ---
+# client:           the client it was begun on
+# connection:       the connection that has its call, while the call is bound
+# call:             the request on its way and the response as it arrives
+# request:          what was asked
+# standing:         whether it has a request
+# request_capacity: how many bytes of storage the encoded request has
+# deadline:         when the whole exchange gives up
+# attempts:         how often the request has been sent
+# reused:           the connection had carried others before this
+# live:             it was made
 pub rec Exchange {
-    client:     *Client;
-    connection: *Connection;
-
-    request:          *u8;
+    client:           *Client;
+    connection:       *connection.Connection;
+    call:             calls.Call;
+    request:          Request;
+    standing:         Standing;
     request_capacity: usize;
-    request_len:      usize;
-    request_sent:     usize;
-
-    response:          *u8;
-    response_capacity: usize;
-
-    items:         *field.Field;
-    item_capacity: usize;
-    fields:        field.Fields;
-    field_limits:  field.Limits;
-
-    queued:   Request;
-    target:   wire.Target;
-    endpoint: ip.Endpoint;
-    parsed:   wire.Parsed;
-    # holds the body bytes at the front of the response buffer
-    reader: wire.Reader;
-    # the reader has begun on this response
-    reading: bool;
-    # some of a response has arrived, so the request is not sent again
-    answered: bool;
-    # the body held is lent to the caller, until its next `body`
-    lent: bool;
-
-    stage:    Stage;
-    cause:    Cause;
-    deadline: time.Instant;
-    # when the exchange last made progress, or began to wait on the peer again
-    progressed_at: time.Instant;
-    max_body:      u64;
-    # the exchange gave up and waits for its cancelled operation to settle
-    expiring: bool;
-    # it already reconnected once after a kept connection failed it
-    retried: bool;
-    # a closing connection may still write into its buffers
-    releasing: bool;
-    live:      bool;
-}
-
-fun empty_view() view.View {
-    var value: view.View;
-    value.data = nil;
-    value.len  = 0;
-    ret value;
+    deadline:         time.Instant;
+    attempts:         usize;
+    reused:           bool;
+    live:             bool;
 }
 
 fun resolve_literal(context: ptr, host: view.View, port: u16,
@@ -469,62 +407,21 @@ pub fun resolve_now(host: view.View, port: u16, output: *ip.Endpoint) bool {
     ret true;
 }
 
-fun renew_scope(connection: *Connection) bool {
-    if (connection.scope_live) {
-        cancel.dnit(?connection.scope);
-        connection.scope_live = false;
-    }
-    if (!operation_ok(cancel.make_root(?connection.scope, opt[time.Instant].none{}))) {
-        ret false;
-    }
-    connection.scope_live = true;
-    ret true;
-}
-
-fun reset_connection(connection: *Connection) {
-    connection.state       = FREE;
-    connection.host_len    = 0;
-    connection.port        = 0;
-    connection.https       = false;
-    connection.secured     = false;
-    connection.stream      = tcp.Stream{handle: io_handle.invalid_socket()};
-    connection.stream_live = false;
-    connection.tls         = origination.no_handle();
-    connection.exchange    = nil;
-    connection.served      = 0;
-    var i: usize = 0;
-    for (i < OP_COUNT) {
-        connection.outstanding[i] = false;
-        i                         = i + 1;
-    }
-}
-
-# the client stays where it is made: every connection's completions are bound
-# to its address. `addresses` answers the names no route covers.
+# the client stays where it is made: its connections point at it. `addresses`
+# answers the names no route covers.
 pub fun make(client: *Client, addresses: Addresses) bool {
     if (client == nil || addresses.resolve::usize == 0) { ret false; }
-    client.live        = false;
-    client.attached    = false;
-    client.driver      = nil;
-    client.plane       = wake.no_waker();
-    client.addresses   = addresses;
-    client.trust       = nil;
+    page.make(?client.shared.heap);
+    client.shared.driver    = nil;
+    client.shared.plane     = wake.no_waker();
+    client.shared.addresses = addresses;
+    client.shared.trust     = nil;
+    origins.clear(?client.shared.known);
+    client.connections = nil;
     client.user_agent  = view.view(USER_AGENT, str_len(USER_AGENT));
     client.route_count = 0;
-    var i: usize = 0;
-    for (i < MAX_CONNECTIONS) {
-        val connection: *Connection = ?client.connections[i];
-        connection.client     = client;
-        connection.scope_live = false;
-        reset_connection(connection);
-        var slot: usize = 0;
-        for (slot < OP_COUNT) {
-            connection.bindings[slot] = io_route.make((connection)::ptr, settle, slot);
-            slot                      = slot + 1;
-        }
-        i = i + 1;
-    }
-    client.live = true;
+    client.attached    = false;
+    client.live        = true;
     ret true;
 }
 
@@ -533,9 +430,9 @@ pub fun make(client: *Client, addresses: Addresses) bool {
 # does, and reaches nothing in between.
 pub fun attach(client: *Client, driver: *net_async.Driver, plane: wake.Waker) bool {
     if (client == nil || !client.live || driver == nil || client.attached) { ret false; }
-    client.driver   = driver;
-    client.plane    = plane;
-    client.attached = true;
+    client.shared.driver = driver;
+    client.shared.plane  = plane;
+    client.attached      = true;
     ret true;
 }
 
@@ -548,13 +445,13 @@ pub fun attached(client: *Client) bool {
 pub fun set_trust(client: *Client, trust: *cert.TrustStore) bool {
     if (client == nil || !client.live)  { ret false; }
     if (trust != nil && trust.len == 0) { ret false; }
-    client.trust = trust;
+    client.shared.trust = trust;
     ret true;
 }
 
 pub fun trusts(client: *Client) usize {
-    if (client == nil || client.trust == nil) { ret 0; }
-    ret client.trust.len;
+    if (client == nil || client.shared.trust == nil) { ret 0; }
+    ret client.shared.trust.len;
 }
 
 # the user-agent the client sends when a request carries none. the bytes stay
@@ -565,27 +462,13 @@ pub fun set_user_agent(client: *Client, value: view.View) bool {
     ret true;
 }
 
-fun same_name(stored: *u8, stored_len: usize, host: view.View) bool {
-    if (stored_len != host.len) { ret false; }
-    var i: usize = 0;
-    for (i < host.len) {
-        var a: u8 = stored[i];
-        var b: u8 = host.data[i];
-        if (a >= 'A' && a <= 'Z') { a = a + 32; }
-        if (b >= 'A' && b <= 'Z') { b = b + 32; }
-        if (a != b)               { ret false; }
-        i = i + 1;
-    }
-    ret true;
-}
-
 # sends every request for `host` to `origin`, replacing any earlier route
 pub fun route(client: *Client, host: view.View, origin: Origin) bool {
     if (client == nil || !client.live || !origin.configured || host.data == nil
         || host.len == 0 || host.len > wire.MAX_HOST_BYTES) { ret false; }
     var index: usize = 0;
     for (index < client.route_count
-        && !same_name(?client.routes[index].host[0],
+        && !origins.same_host(?client.routes[index].host[0],
         client.routes[index].host_len, host)) { index = index + 1; }
     if (index == client.route_count) {
         if (client.route_count == MAX_ROUTES) { ret false; }
@@ -604,7 +487,7 @@ pub fun route(client: *Client, host: view.View, origin: Origin) bool {
 fun route_for(client: *Client, host: view.View) *Route {
     var i: usize = 0;
     for (i < client.route_count) {
-        if (same_name(?client.routes[i].host[0], client.routes[i].host_len, host)) {
+        if (origins.same_host(?client.routes[i].host[0], client.routes[i].host_len, host)) {
             ret ?client.routes[i];
         }
         i = i + 1;
@@ -620,50 +503,26 @@ pub fun make_exchange(exchange: *Exchange, request: *u8, request_capacity: usize
         || request_capacity == 0 || response_capacity == 0 || item_capacity == 0) {
         ret false;
     }
-    exchange.client            = nil;
-    exchange.connection        = nil;
-    exchange.request           = request;
-    exchange.request_capacity  = request_capacity;
-    exchange.response          = response;
-    exchange.response_capacity = response_capacity;
-    exchange.items             = items;
-    exchange.item_capacity     = item_capacity;
-    exchange.field_limits      = limits;
-    exchange.fields            = field.init(items, item_capacity, limits);
-    exchange.stage             = IDLE;
-    exchange.releasing         = false;
-    exchange.deadline          = time.Instant{sec: 0, nsec: 0};
-    exchange.progressed_at     = exchange.deadline;
-    clear_exchange(exchange);
+    exchange.client             = nil;
+    exchange.connection         = nil;
+    exchange.standing           = EMPTY;
+    exchange.request_capacity   = request_capacity;
+    exchange.deadline           = time.Instant{sec: 0, nsec: 0};
+    exchange.attempts           = 0;
+    exchange.reused             = false;
+    exchange.call.encoded       = request;
+    exchange.call.encoded_len   = 0;
+    exchange.call.encoded_body  = 0;
+    exchange.call.buffer        = response;
+    exchange.call.capacity      = response_capacity;
+    exchange.call.items         = items;
+    exchange.call.item_capacity = item_capacity;
+    exchange.call.limits        = limits;
+    exchange.call.streamed      = false;
+    exchange.call.progressed_at = exchange.deadline;
+    calls.clear(?exchange.call);
     exchange.live = true;
     ret true;
-}
-
-fun clear_exchange(exchange: *Exchange) {
-    exchange.request_len     = 0;
-    exchange.request_sent    = 0;
-    exchange.expiring        = false;
-    exchange.retried         = false;
-    exchange.cause           = CAUSE_NONE;
-    exchange.max_body        = exchange.response_capacity::u64;
-    exchange.parsed.status   = 0;
-    exchange.parsed.fields   = nil;
-    exchange.parsed.body     = empty_view();
-    exchange.parsed.reusable = false;
-    exchange.reading         = false;
-    exchange.answered        = false;
-    exchange.lent            = false;
-    wire.drop_body(?exchange.reader);
-}
-
-# ends the exchange. one that had given up is a timeout, whatever its cancelled
-# operation went on to report
-fun fail(exchange: *Exchange, cause: Cause) Status {
-    exchange.cause = cause;
-    if (exchange.expiring) { exchange.cause = CAUSE_TIMEOUT; }
-    exchange.stage    = BROKEN;
-    exchange.expiring = false;
-    ret FAILED;
 }
 
 fun deadline_from(now: time.Instant, timeout_ns: u64) time.Instant {
@@ -671,18 +530,13 @@ fun deadline_from(now: time.Instant, timeout_ns: u64) time.Instant {
     ret clock.after(now, timeout_ns);
 }
 
-fun in_flight(exchange: *Exchange) bool {
-    ret exchange.stage != IDLE && exchange.stage != COMPLETE
-        && exchange.stage != BROKEN;
-}
-
 # when the exchange gives up: its deadline, or sooner once it has waited out
 # the idle timeout. time a stream is held by its caller is not the peer's silence
 fun due(exchange: *Exchange) time.Instant {
-    if (exchange.queued.idle_timeout_ns == 0 || !in_flight(exchange)
-        || exchange.stage == HELD) { ret exchange.deadline; }
-    val silent: time.Instant = deadline_from(exchange.progressed_at,
-        exchange.queued.idle_timeout_ns);
+    if (exchange.request.idle_timeout_ns == 0 || exchange.standing != BEGUN
+        || exchange.call.state == calls.HELD) { ret exchange.deadline; }
+    val silent: time.Instant = deadline_from(exchange.call.progressed_at,
+        exchange.request.idle_timeout_ns);
     if (time.instant_before(silent, exchange.deadline)) { ret silent; }
     ret exchange.deadline;
 }
@@ -691,44 +545,29 @@ fun expired(exchange: *Exchange, now: time.Instant) bool {
     ret time.instant_before(due(exchange), now);
 }
 
-# whether the final response's head has arrived
-fun headed(exchange: *Exchange) bool {
-    ret exchange.parsed.fields != nil;
-}
-
-# whether the response may be read: at its end, or for a streamed one from its
-# head on, however its body fares
-fun ready(exchange: *Exchange) bool {
-    ret exchange.stage == COMPLETE || (exchange.queued.streamed && headed(exchange));
-}
-
-fun transferring(connection: *Connection) bool {
-    ret connection.outstanding[OP_CONNECT] || connection.outstanding[OP_WRITE]
-        || connection.outstanding[OP_READ];
-}
-
-fun tls_operating(connection: *Connection) bool {
-    ret connection.secured && origination.operating(connection.tls);
+# whether a request waits on the client, on its peer or on its caller
+fun in_flight(exchange: *Exchange) bool {
+    ret exchange.standing == HELD_BACK
+        || (exchange.standing == BEGUN && calls.in_flight(?exchange.call));
 }
 
 # when the request in flight gives up, when one is: at its deadline, or once its
-# peer has been silent for the idle timeout. an exchange that has already given
-# up waits on a completion, not on the clock.
+# peer has been silent for the idle timeout
 pub fun deadline(exchange: *Exchange, at: *time.Instant) bool {
-    if (exchange == nil || !exchange.live || !in_flight(exchange)
-        || exchange.expiring) { ret false; }
+    if (exchange == nil || !exchange.live || !in_flight(exchange)) { ret false; }
     @at = due(exchange);
     ret true;
 }
 
 # nothing in flight and nothing of it left to release
 pub fun idle(exchange: *Exchange) bool {
-    ret exchange != nil && exchange.live && exchange.stage == IDLE
-        && !exchange.releasing;
+    ret exchange != nil && exchange.live && exchange.standing == EMPTY
+        && !exchange.call.bound;
 }
 
 pub fun releasing(exchange: *Exchange) bool {
-    ret exchange != nil && exchange.live && exchange.releasing;
+    ret exchange != nil && exchange.live && exchange.standing != BEGUN
+        && exchange.call.bound;
 }
 
 # begins one request on `client`. a request that arrives while the exchange's
@@ -737,42 +576,54 @@ pub fun releasing(exchange: *Exchange) bool {
 pub fun begin(exchange: *Exchange, client: *Client, request: Request,
     now: time.Instant) Status {
     if (exchange == nil || !exchange.live || !attached(client)) { ret INVALID; }
-    if (exchange.stage != IDLE)                                 { ret INVALID; }
-    exchange.client        = client;
-    exchange.queued        = request;
-    exchange.deadline      = deadline_from(now, request.timeout_ns);
-    exchange.progressed_at = now;
-    if (exchange.releasing) {
-        exchange.stage = QUEUED;
+    if (exchange.standing != EMPTY)                             { ret INVALID; }
+    exchange.client   = client;
+    exchange.request  = request;
+    exchange.deadline = deadline_from(now, request.timeout_ns);
+    if (exchange.call.bound) {
+        exchange.standing = HELD_BACK;
         ret PENDING;
     }
-    val started: Status = start_exchange(exchange);
-    if (started != PENDING) { ret started; }
-    ret advance_resolving(exchange, now);
+    ret start_exchange(exchange, now);
 }
 
-fun start_exchange(exchange: *Exchange) Status {
-    val request: Request = exchange.queued;
-    val client:  *Client = exchange.client;
-    clear_exchange(exchange);
-    if (!wire.split_url(request.url, ?exchange.target)) {
-        ret fail(exchange, CAUSE_ADDRESS);
-    }
+fun refuse(exchange: *Exchange, why: Cause) Status {
+    calls.fail(?exchange.call, why);
+    ret FAILED;
+}
+
+# checks a request and sends it on its way, as far as that goes at once
+fun start_exchange(exchange: *Exchange, now: time.Instant) Status {
+    val request: Request     = exchange.request;
+    val client:  *Client     = exchange.client;
+    val call:    *calls.Call = ?exchange.call;
+    exchange.standing = BEGUN;
+    exchange.attempts = 0;
+    calls.clear(call);
+    calls.progress(call, now);
+    call.streamed     = request.streamed;
+    call.method       = request.method;
+    call.headers      = request.headers;
+    call.header_count = request.header_count;
+    call.body         = request.body;
+    call.user_agent   = client.user_agent;
+    call.max_body     = body_limit(request, call.capacity);
+    if (!wire.split_url(request.url, ?call.target)) { ret refuse(exchange, CAUSE_ADDRESS); }
+
     # an https peer is reached over tls, and only against anchors the owner
     # configured. without them it is refused rather than reached unverified
-    val route: *Route = route_for(client, exchange.target.host);
-    if (exchange.target.secure && client.trust == nil
-        && (route == nil || !route.origin.cleartext)) {
-        ret fail(exchange, CAUSE_TRUST);
-    }
-    val written: usize = wire.encode_request(request.method, exchange.target,
-        request.headers, request.header_count, request.body, client.user_agent,
-        exchange.request, exchange.request_capacity);
-    if (written == 0) { ret fail(exchange, CAUSE_REQUEST); }
-    exchange.request_len = written;
-    exchange.max_body    = body_limit(request, exchange.response_capacity);
-    exchange.stage       = RESOLVING;
-    ret PENDING;
+    val route: *Route = route_for(client, call.target.host);
+    if (call.target.secure && client.shared.trust == nil
+        && (route == nil || !route.origin.cleartext)) { ret refuse(exchange, CAUSE_TRUST); }
+
+    val encoded: wire.Encoded = wire.encode_request(call.method, call.target, call.headers,
+        call.header_count, call.body, call.user_agent, call.encoded, exchange.request_capacity);
+    call.encoded_len  = encoded.length;
+    call.encoded_body = encoded.body;
+    if (call.encoded_len == 0) { ret refuse(exchange, CAUSE_REQUEST); }
+
+    call.state = calls.WAITING;
+    ret poll(exchange, now);
 }
 
 # the most body bytes a request accepts. a whole body is held in the response
@@ -787,488 +638,89 @@ fun body_limit(request: Request, capacity: usize) u64 {
     ret asked;
 }
 
-fun kept_for(client: *Client, target: wire.Target) *Connection {
-    var i: usize = 0;
-    for (i < MAX_CONNECTIONS) {
-        val connection: *Connection = ?client.connections[i];
-        if (connection.state == KEPT && connection.port == target.port
-            && connection.https == target.secure
-            && same_name(?connection.host[0], connection.host_len, target.host)) {
-            ret connection;
+# free the connections that have closed
+fun reap(client: *Client) {
+    var link: **connection.Connection = ?client.connections;
+    for (@link != nil) {
+        val value: *connection.Connection = @link;
+        if (value.state == connection.CLOSED) {
+            @link = value.next;
+            connection.free(value);
         }
-        i = i + 1;
+        or { link = ?value.next; }
     }
-    ret nil;
 }
 
-fun free_connection(client: *Client) *Connection {
-    var i: usize = 0;
-    for (i < MAX_CONNECTIONS) {
-        if (client.connections[i].state == FREE) { ret ?client.connections[i]; }
-        i = i + 1;
-    }
-    ret nil;
-}
-
-# the kept connection unused longest, to make room for another host
-fun oldest_kept(client: *Client) *Connection {
-    var chosen: *Connection = nil;
-    var i:      usize       = 0;
-    for (i < MAX_CONNECTIONS) {
-        val connection: *Connection = ?client.connections[i];
-        if (connection.state == KEPT && (chosen == nil
-            || time.instant_before(connection.kept_at, chosen.kept_at))) {
-            chosen = connection;
-        }
-        i = i + 1;
-    }
-    ret chosen;
-}
-
-fun context_of(connection: *Connection, slot: usize) usize {
-    ret io_route.context(?connection.bindings[slot]);
-}
-
-# the exchange's first submissions: a kept connection to the host is written
-# to at once, and otherwise an address that resolves at once connects here, so
-# the exchange is on the wire before begin returns
-fun advance_resolving(exchange: *Exchange, now: time.Instant) Status {
-    val client: *Client = exchange.client;
-    for {
-        val kept: *Connection = kept_for(client, exchange.target);
-        if (kept == nil) { brk; }
-        if (clock.between_ns(kept.kept_at, now) < IDLE_NS) {
-            kept.state          = BUSY;
-            kept.exchange       = exchange;
-            exchange.connection = kept;
-            if (!submit_write(exchange)) { ret fail(exchange, CAUSE_WRITE); }
-            exchange.stage = WRITING;
-            ret PENDING;
-        }
-        close_connection(kept);
-    }
-    var target_https: bool   = exchange.target.secure;
-    var resolved:     Status = OK;
-    val route:        *Route = route_for(client, exchange.target.host);
-    if (route != nil) {
-        exchange.endpoint = route.origin.endpoint;
-        if (route.origin.cleartext) { target_https = false; }
-    }
-    or {
-        resolved = client.addresses.resolve(client.addresses.ctx,
-            exchange.target.host, exchange.target.port, ?exchange.endpoint);
-    }
-    if (resolved == PENDING) {
-        if (expired(exchange, now)) { ret fail(exchange, CAUSE_TIMEOUT); }
-        ret PENDING;
-    }
-    if (resolved != OK) { ret fail(exchange, CAUSE_ADDRESS); }
-    var connection: *Connection = free_connection(client);
-    if (connection == nil) {
-        # a kept connection to another host gives way, and its slot is free
-        # once its close lands
-        val evicted: *Connection = oldest_kept(client);
-        if (evicted == nil) { ret fail(exchange, CAUSE_CAPACITY); }
-        close_connection(evicted);
-        connection = free_connection(client);
-        if (connection == nil) {
-            if (expired(exchange, now)) { ret fail(exchange, CAUSE_TIMEOUT); }
-            ret PENDING;
-        }
-    }
-    if (!renew_scope(connection)) { ret fail(exchange, CAUSE_CONNECT); }
-    var i: usize = 0;
-    for (i < exchange.target.host.len) {
-        connection.host[i] = exchange.target.host.data[i];
-        i                  = i + 1;
-    }
-    connection.host_len = exchange.target.host.len;
-    connection.port     = exchange.target.port;
-    connection.https    = exchange.target.secure;
-    connection.secured  = target_https;
-    connection.served   = 0;
-    connection.state    = BUSY;
-    connection.exchange = exchange;
-    exchange.connection = connection;
-    val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_connect(
-        client.driver, ?connection.scope, exchange.endpoint,
-        context_of(connection, OP_CONNECT));
-    if (sel submitted.err) { ret fail(exchange, CAUSE_CONNECT); }
-    connection.outstanding[OP_CONNECT] = true;
-    exchange.stage                     = CONNECTING;
-    exchange.progressed_at             = now;
-    ret PENDING;
-}
-
-# reads into the response buffer behind the body held there
-fun submit_read(exchange: *Exchange) bool {
-    val connection: *Connection = exchange.connection;
-    if (exchange.expiring || connection == nil) { ret false; }
-    val held: usize = exchange.reader.held;
-    val room: usize = exchange.response_capacity - held;
-    if (room == 0) { ret false; }
-    if (connection.secured) {
-        ret origination.start_read(connection.tls, ?exchange.response[held], room)
-            == origination.PENDING;
-    }
-    val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
-        exchange.client.driver, ?connection.scope, ?connection.stream,
-        ?exchange.response[held], room, context_of(connection, OP_READ));
-    if (sel submitted.err) { ret false; }
-    connection.outstanding[OP_READ] = true;
-    ret true;
-}
-
-fun submit_write(exchange: *Exchange) bool {
-    val connection: *Connection = exchange.connection;
-    if (exchange.expiring || connection == nil) { ret false; }
-    val remaining: usize = exchange.request_len - exchange.request_sent;
-    if (connection.secured) {
-        ret origination.start_write(connection.tls,
-            ?exchange.request[exchange.request_sent], remaining)
-            == origination.PENDING;
-    }
-    val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
-        exchange.client.driver, ?connection.scope, ?connection.stream,
-        ?exchange.request[exchange.request_sent], remaining,
-        context_of(connection, OP_WRITE));
-    if (sel submitted.err) { ret false; }
-    connection.outstanding[OP_WRITE] = true;
-    ret true;
-}
-
-fun start_writing(exchange: *Exchange) {
-    if (!submit_write(exchange)) {
-        fail(exchange, CAUSE_WRITE);
-        ret;
-    }
-    exchange.stage = WRITING;
-}
-
-fun start_reading(exchange: *Exchange) {
-    if (!submit_read(exchange)) {
-        fail(exchange, CAUSE_READ);
-        ret;
-    }
-    exchange.stage = READING;
-}
-
-# reads the `arrived` bytes behind the body held, and settles the exchange when
-# they end the response or cannot be one
-fun parse_available(exchange: *Exchange, arrived: usize, eof: bool) Status {
-    if (!exchange.reading) {
-        if (!wire.begin(?exchange.reader, exchange.queued.method, exchange.items,
-            exchange.item_capacity, exchange.field_limits, exchange.max_body)) {
-            ret fail(exchange, CAUSE_REQUEST);
-        }
-        exchange.reading = true;
-    }
-    val parsed: wire.Parse = wire.read(?exchange.reader, exchange.response,
-        exchange.reader.held + arrived, eof, ?exchange.parsed);
-    if (parsed == wire.PARSE_OK) {
-        exchange.stage    = COMPLETE;
-        exchange.expiring = false;
-        ret OK;
-    }
-    if (parsed == wire.PARSE_INCOMPLETE) { ret PENDING; }
-    if (parsed == wire.PARSE_LIMIT)      { ret fail(exchange, CAUSE_TOO_LARGE); }
-    ret fail(exchange, CAUSE_PROTOCOL);
-}
-
-# accounts what a settled write sent, over either transport. what left before a
-# cancel took effect has left, so the bytes are counted before the error is
-# weighed: a request fully written and then cancelled counts as sent.
-fun account_sent(exchange: *Exchange, bytes: usize, failed: bool) {
-    exchange.request_sent = exchange.request_sent + bytes;
-    if (exchange.request_sent == exchange.request_len) {
-        start_reading(exchange);
-        ret;
-    }
-    # more of the request is still unsent, so an error ends the exchange
-    if (failed || bytes == 0) {
-        fail(exchange, CAUSE_WRITE);
-        ret;
-    }
-    start_writing(exchange);
-}
-
-# accounts what a settled read brought, over either transport. a response that
-# fully arrived and was then cancelled is still a response, so the bytes are
-# read before the error is weighed.
+# finds the exchange's call a connection: an open one with a place, one that is
+# opening and may have, or a new one
 # ---
-# exchange: the exchange, whose read has settled
-# bytes:    how many bytes the read placed behind the body held
-# eof:      the peer ended the connection as its transport ends one
-# lost:     why nothing more can arrive, or CAUSE_NONE
-fun account_arrived(exchange: *Exchange, bytes: usize, eof: bool, lost: Cause) {
-    val awaiting_head: bool = !headed(exchange);
-    if (bytes != 0)                                       { exchange.answered = true; }
-    if (parse_available(exchange, bytes, eof) != PENDING) { ret; }
-    if (lost != CAUSE_NONE || exchange.expiring) {
-        fail(exchange, lost);
-        ret;
+# ret: false when there is no memory for one
+fun connect(exchange: *Exchange, now: time.Instant) bool {
+    val client: *Client         = exchange.client;
+    val call:   *calls.Call     = ?exchange.call;
+    val asked:  version.Version = exchange.request.version;
+    exchange.attempts = exchange.attempts + 1;
+    maintain(client, now);
+
+    var value: *connection.Connection = client.connections;
+    for (value != nil) {
+        if (value.state == connection.OPEN && origins.is(?value.plan.origin, call.target)
+            && (asked == version.ANY || value.speaks == asked)
+            && join(exchange, value, now)) { ret true; }
+        value = value.next;
     }
 
-    # a stream goes no further than its caller has asked: to the head, and then
-    # to each next piece of the body
-    if (exchange.queued.streamed && headed(exchange)
-        && (awaiting_head || exchange.reader.held != 0)) {
-        exchange.stage = HELD;
-        ret;
-    }
-
-    # only a whole response fills the buffer and still wants more
-    if (exchange.reader.held == exchange.response_capacity) {
-        fail(exchange, CAUSE_TOO_LARGE);
-        ret;
-    }
-    start_reading(exchange);
-}
-
-fun handshake_cause(failure: tls_error.Error) Cause {
-    if (failure == tls_error.BAD_CERTIFICATE || failure == tls_error.UNKNOWN_CA
-        || failure == tls_error.CERTIFICATE_EXPIRED
-        || failure == tls_error.HOSTNAME_MISMATCH
-        || failure == tls_error.UNSUPPORTED_ALGORITHM) { ret CAUSE_UNTRUSTED; }
-    if (failure == tls_error.RESOURCE_LIMIT) { ret CAUSE_CAPACITY; }
-    ret CAUSE_HANDSHAKE;
-}
-
-fun handle_connect(exchange: *Exchange, completion: io_runtime.Completion) {
-    val connection: *Connection = exchange.connection;
-    if (completion.has_error || exchange.expiring) {
-        fail(exchange, CAUSE_CONNECT);
-        ret;
-    }
-    if (connection.secured) {
-        # the certificate is verified for the name the url gives, whatever
-        # address a route sent us to
-        val begun: origination.Status = origination.begin(?connection.tls,
-            exchange.client.driver, ?connection.stream, exchange.target.host,
-            exchange.client.trust, (connection)::ptr, secured);
-        if (begun != origination.PENDING) {
-            if (origination.live() == origination.capacity()) {
-                fail(exchange, CAUSE_CAPACITY);
-                ret;
-            }
-            fail(exchange, CAUSE_HANDSHAKE);
-            ret;
+    # an origin that takes one exchange on each connection is worth no waiting for
+    var speaks: version.Version = asked;
+    if (asked == version.ANY) { speaks = origins.speaks(?client.shared.known, call.target, now); }
+    value = client.connections;
+    for (value != nil) {
+        if (connection.opening(value) && value.plan.asked == asked
+            && origins.is(?value.plan.origin, call.target)
+            && (speaks != version.HTTP11 || value.calls.count == 0)) {
+            ret join(exchange, value, now);
         }
-        exchange.stage = HANDSHAKING;
-        ret;
+        value = value.next;
     }
-    start_writing(exchange);
+
+    var plan: connection.Plan;
+    origins.key(?plan.origin, call.target);
+    plan.asked   = asked;
+    plan.secured = call.target.secure;
+    plan.routed  = false;
+    val route: *Route = route_for(client, call.target.host);
+    if (route != nil) {
+        plan.routed   = true;
+        plan.endpoint = route.origin.endpoint;
+        plan.secured  = plan.secured && !route.origin.cleartext;
+    }
+    value = connection.open(?client.shared, ?plan, now);
+    if (value == nil) { ret false; }
+    value.next         = client.connections;
+    client.connections = value;
+    ret join(exchange, value, now);
 }
 
-# advances a secured exchange by every tls operation that has settled. one that
-# settles from bytes mach-tls already holds has no completion of its own, so the
-# next is looked at as soon as it is started.
-fun settle_secure(exchange: *Exchange) {
-    val connection: *Connection = exchange.connection;
-    for (in_flight(exchange) && tls_operating(connection)) {
-        val progress: origination.Status = origination.poll(connection.tls);
-        if (progress == origination.PENDING) { ret; }
-        val failed: bool = progress != origination.OK;
-
-        # a handshake carries no application bytes, so it fails on any error
-        if (exchange.stage == HANDSHAKING) {
-            if (failed) {
-                fail(exchange, handshake_cause(origination.failure(connection.tls)));
-                ret;
-            }
-            start_writing(exchange);
-        }
-        or (exchange.stage == WRITING) {
-            account_sent(exchange, origination.transferred(connection.tls), failed);
-        }
-        or (exchange.stage == READING) {
-            settle_secure_read(exchange, failed);
-        }
-    }
-}
-
-# a tls peer ends its connection with a close of its own. the socket ending
-# without one cuts the response short, even one framed by the close (rfc 9112
-# section 9.8)
-fun settle_secure_read(exchange: *Exchange, failed: bool) {
-    val tls:   origination.Handle = exchange.connection.tls;
-    val bytes: usize              = origination.transferred(tls);
-    val eof:   bool               = !failed && (bytes == 0 || origination.peer_closed(tls));
-    var lost:  Cause              = CAUSE_NONE;
-    if (failed) {
-        lost = CAUSE_READ;
-        if (origination.failure(tls) == tls_error.CLOSED) { lost = CAUSE_PROTOCOL; }
-    }
-    account_arrived(exchange, bytes, eof, lost);
-}
-
-fun handle_write(exchange: *Exchange, completion: io_runtime.Completion) {
-    account_sent(exchange, completion.bytes, completion.has_error);
-}
-
-fun handle_read(exchange: *Exchange, completion: io_runtime.Completion) {
-    # a cancelled read reports no bytes without the stream having ended
-    val eof: bool = !completion.has_error
-        && (completion.bytes == 0 || completion.end_of_stream);
-    var lost: Cause = CAUSE_NONE;
-    if (completion.has_error) { lost = CAUSE_READ; }
-    account_arrived(exchange, completion.bytes, eof, lost);
-}
-
-fun adopt_stream(connection: *Connection, completion: io_runtime.Completion) {
-    var connected: io_runtime.Completion = completion;
-    connection.stream      = net_async.stream(?connected);
-    connection.stream_live = true;
-}
-
-fun dispatch(exchange: *Exchange, slot: usize, completion: io_runtime.Completion) {
-    val connection: *Connection = exchange.connection;
-    if (slot == OP_CONNECT && !completion.has_error) {
-        adopt_stream(connection, completion);
-    }
-    # a completion that arrives after the exchange settled releases its
-    # resource and changes nothing else
-    if (exchange.stage == BROKEN || exchange.stage == COMPLETE) { ret; }
-    exchange.progressed_at = clock.instant();
-    if (slot == OP_CONNECT && exchange.stage == CONNECTING) {
-        handle_connect(exchange, completion);
-    }
-    or (slot == OP_WRITE && exchange.stage == WRITING) {
-        handle_write(exchange, completion);
-    }
-    or (slot == OP_READ && exchange.stage == READING) {
-        handle_read(exchange, completion);
-    }
-}
-
-# the exchange a closing connection held no longer shares its buffers with it
-fun let_go(connection: *Connection) {
-    val exchange: *Exchange = connection.exchange;
-    connection.exchange = nil;
-    if (exchange == nil)                   { ret; }
-    if (exchange.connection == connection) { exchange.connection = nil; }
-    exchange.releasing = false;
-}
-
-# the close of a connection, advanced by the completions it waits on: every
-# cancelled transfer lands first, so no buffer is reused while the kernel can
-# still write to it, then the tls engine is released, then the socket is closed
-# under a fresh scope, and the slot is free once that lands.
-fun advance_close(connection: *Connection) {
-    if (connection.state != CLOSING) { ret; }
-    if (transferring(connection))    { ret; }
-    if (origination.active(connection.tls)) {
-        if (origination.operating(connection.tls)) {
-            origination.poll(connection.tls);
-            if (origination.operating(connection.tls)) { ret; }
-        }
-        if (!origination.release(connection.tls)) { ret; }
-        connection.tls = origination.no_handle();
-    }
-    let_go(connection);
-    if (connection.outstanding[OP_CLOSE]) { ret; }
-    if (connection.stream_live) {
-        renew_scope(connection);
-        val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_stream_close(
-            connection.client.driver, ?connection.scope, ?connection.stream,
-            lifecycle.ABORTIVE, context_of(connection, OP_CLOSE));
-        connection.stream_live = false;
-        if (sel submitted.ok) {
-            connection.outstanding[OP_CLOSE] = true;
-            ret;
-        }
-    }
-    reset_connection(connection);
-    wake.wake(?connection.client.plane);
-}
-
-# gives the connection up. what it has in flight is cancelled and released on
-# its completions.
-fun close_connection(connection: *Connection) {
-    if (connection.state == FREE || connection.state == CLOSING) { ret; }
-    if (tls_operating(connection))                               { origination.cancel_operation(connection.tls); }
-    if (transferring(connection) && connection.scope_live) {
-        transition_ok(cancel.cancel(?connection.scope));
-    }
-    connection.state = CLOSING;
-    advance_close(connection);
-}
-
-# every completion a connection submitted lands here, routed by whoever
-# delivers its runtime, and wakes the plane so the exchange is stepped on the
-# next turn
-fun settle(context: ptr, slot: usize, completion: io_runtime.Completion) {
-    val connection: *Connection = context::*Connection;
-    if (connection == nil || slot >= OP_COUNT) { ret; }
-    wake.wake(?connection.client.plane);
-    connection.outstanding[slot] = false;
-    if (connection.state == CLOSING) {
-        if (slot == OP_CONNECT && !completion.has_error) {
-            adopt_stream(connection, completion);
-        }
-        advance_close(connection);
-        ret;
-    }
-    if (connection.state == BUSY && connection.exchange != nil) {
-        dispatch(connection.exchange, slot, completion);
-    }
-}
-
-# the tls engine settled one of its operations
-fun secured(context: ptr) {
-    val connection: *Connection = context::*Connection;
-    if (connection == nil) { ret; }
-    wake.wake(?connection.client.plane);
-    if (connection.state == CLOSING) {
-        advance_close(connection);
-        ret;
-    }
-    val exchange: *Exchange = connection.exchange;
-    if (connection.state != BUSY || exchange == nil) { ret; }
-    exchange.progressed_at = clock.instant();
-    settle_secure(exchange);
-}
-
-# gives up on the exchange in flight. the outstanding operation is cancelled
-# and the exchange settles on its completion, which may still carry a whole
-# response.
-fun expire(exchange: *Exchange) Status {
-    val connection: *Connection = exchange.connection;
-    if (connection != nil && tls_operating(connection)) {
-        exchange.expiring = true;
-        origination.cancel_operation(connection.tls);
-        ret PENDING;
-    }
-    if (connection != nil && transferring(connection)) {
-        exchange.expiring = true;
-        transition_ok(cancel.cancel(?connection.scope));
-        ret PENDING;
-    }
-    ret fail(exchange, CAUSE_TIMEOUT);
-}
-
-# a kept connection the peer closed while it sat unused fails the first
-# exchange that reuses it before any of the response arrives. that exchange
-# reconnects once, when its request is safe to send twice. once anything has
-# arrived the caller may have seen it, and nothing is sent again.
-fun retry_stale(exchange: *Exchange, now: time.Instant) bool {
-    val connection: *Connection = exchange.connection;
-    if (connection == nil || connection.served == 0 || exchange.retried
-        || !exchange.queued.replay_safe || exchange.answered
-        || transferring(connection) || tls_operating(connection)) { ret false; }
-    if (exchange.cause != CAUSE_WRITE && exchange.cause != CAUSE_READ
-        && exchange.cause != CAUSE_PROTOCOL) { ret false; }
-    if (expired(exchange, now)) { ret false; }
-    close_connection(connection);
-    let_go(connection);
-    exchange.connection    = nil;
-    exchange.request_sent  = 0;
-    exchange.reading       = false;
-    exchange.cause         = CAUSE_NONE;
-    exchange.retried       = true;
-    exchange.stage         = RESOLVING;
-    exchange.progressed_at = now;
+fun join(exchange: *Exchange, value: *connection.Connection, now: time.Instant) bool {
+    if (!connection.join(value, ?exchange.call, now)) { ret false; }
+    exchange.connection = value;
+    exchange.reused     = value.served != 0;
+    connection.advance(value, now);
     ret true;
+}
+
+# whether a failed request goes out again. nothing is sent twice once any of a
+# response has arrived, since the caller may have seen it. before that a request
+# its peer never began on goes out again whatever it asks, a bounded number of
+# times. one that failed on a kept connection may have met a peer that closed it
+# while it sat unused, and goes to another once if sending it twice is harmless
+fun resends(exchange: *Exchange, now: time.Instant) bool {
+    val call: *calls.Call = ?exchange.call;
+    if (call.state != calls.BROKEN || call.answered || expired(exchange, now)) { ret false; }
+    if (call.unprocessed)                                                      { ret exchange.attempts < MAX_ATTEMPTS; }
+    if (call.cause != CAUSE_WRITE && call.cause != CAUSE_READ
+        && call.cause != CAUSE_PROTOCOL) { ret false; }
+    ret exchange.reused && exchange.request.replay_safe;
 }
 
 # advances the exchange by whatever has completed. never waits.
@@ -1278,45 +730,43 @@ fun retry_stale(exchange: *Exchange, now: time.Instant) bool {
 # ret:      OK once `response` may be read: a whole response at its end, a
 #           streamed one from its head on. PENDING until then, or FAILED
 pub fun poll(exchange: *Exchange, now: time.Instant) Status {
-    if (exchange == nil || !exchange.live) { ret INVALID; }
-    if (exchange.stage == IDLE)            { ret INVALID; }
-    if (exchange.stage == QUEUED) {
-        if (exchange.releasing) {
-            if (expired(exchange, now)) { ret fail(exchange, CAUSE_TIMEOUT); }
-            ret PENDING;
+    if (exchange == nil || !exchange.live || exchange.standing == EMPTY) { ret INVALID; }
+    val call: *calls.Call = ?exchange.call;
+    if (exchange.standing == HELD_BACK) {
+        if (!call.bound)             { ret start_exchange(exchange, now); }
+        if (!expired(exchange, now)) { ret PENDING; }
+        exchange.standing = BEGUN;
+        calls.rewind(call);
+        call.state = calls.WAITING;
+        ret refuse(exchange, CAUSE_TIMEOUT);
+    }
+
+    if (call.bound) { connection.advance(exchange.connection, now); }
+    for (!call.bound) {
+        if (resends(exchange, now)) {
+            exchange.reused = false;
+            calls.rewind(call);
+            calls.progress(call, now);
+            call.state = calls.WAITING;
         }
-        exchange.progressed_at = now;
-        val started: Status = start_exchange(exchange);
-        if (started != PENDING) { ret started; }
+        if (call.state != calls.WAITING) { brk; }
+        if (!connect(exchange, now))     { ret refuse(exchange, CAUSE_CAPACITY); }
     }
-    if (exchange.stage == BROKEN && retry_stale(exchange, now)) {}
-    if (exchange.stage == RESOLVING) {
-        val advanced: Status = advance_resolving(exchange, now);
-        if (advanced != PENDING) { ret advanced; }
+
+    if (calls.in_flight(call) && expired(exchange, now)) {
+        calls.fail(call, CAUSE_TIMEOUT);
+        if (call.bound) { connection.leave(exchange.connection, call, now); }
     }
-    # a tls session parked for memory resumes on its pool's wake, which reaches
-    # it through this poll rather than through a completion
-    val connection: *Connection = exchange.connection;
-    if (connection != nil && in_flight(exchange) && !exchange.expiring
-        && tls_operating(connection)) {
-        settle_secure(exchange);
-        if (exchange.stage == BROKEN && retry_stale(exchange, now)) {
-            ret poll(exchange, now);
-        }
-    }
-    if (in_flight(exchange) && !exchange.expiring && expired(exchange, now)) {
-        expire(exchange);
-    }
-    if (ready(exchange))          { ret OK; }
-    if (exchange.stage == BROKEN) { ret FAILED; }
+    if (calls.ready(call))                                     { ret OK; }
+    if (call.state == calls.BROKEN && !resends(exchange, now)) { ret FAILED; }
     ret PENDING;
 }
 
 # pulls the next piece of a streamed response's body. never waits. the piece is
 # decoded bytes, at least one, lent from the response buffer: it is valid until
 # the next `body` or the exchange's next `begin`, and asking for the next gives
-# it back. nothing is read from the socket while the caller holds one, or until
-# it first asks.
+# it back. nothing is put in the buffer while the caller holds one, or until it
+# first asks.
 # ---
 # exchange: the exchange, begun with a streamed request
 # now:      the time, taken after the runtime's completions were delivered
@@ -1325,126 +775,119 @@ pub fun poll(exchange: *Exchange, now: time.Instant) Status {
 #           whole body, or FAILED after the last that arrived before a failure,
 #           which `cause` names
 pub fun body(exchange: *Exchange, now: time.Instant, piece: *view.View) Status {
-    if (exchange == nil || piece == nil || !exchange.queued.streamed) { ret INVALID; }
-    @piece = empty_view();
+    if (exchange == nil || piece == nil || !exchange.request.streamed) { ret INVALID; }
+    @piece = view.view(nil, 0);
     val polled: Status = poll(exchange, now);
     if (polled != OK) { ret polled; }
 
     # the piece lent last is all the buffer holds, so giving it back empties it
-    if (exchange.lent) {
-        wire.drop_body(?exchange.reader);
-        exchange.parsed.body = empty_view();
-        exchange.lent        = false;
-    }
-    if (exchange.stage == HELD && exchange.reader.held == 0) {
-        exchange.progressed_at = now;
-        start_reading(exchange);
-        settle_secure(exchange);
+    val call: *calls.Call = ?exchange.call;
+    calls.reclaim(call);
+    if (call.reader.held == 0 && call.bound
+        && (call.state == calls.HELD || call.state == calls.WRITING)) {
+        if (call.state == calls.HELD) { calls.progress(call, now); }
+        connection.pull(exchange.connection, call, now);
     }
 
-    if (exchange.reader.held != 0) {
-        exchange.lent = true;
-        @piece        = exchange.parsed.body;
+    if (call.reader.held != 0) {
+        call.lent = true;
+        @piece    = call.parsed.body;
         ret OK;
     }
-    if (exchange.stage == COMPLETE) { ret END; }
-    if (exchange.stage == BROKEN)   { ret FAILED; }
+    if (call.state == calls.COMPLETE) { ret END; }
+    if (call.state == calls.BROKEN)   { ret FAILED; }
     ret PENDING;
 }
 
 pub fun stage(exchange: *Exchange) Stage {
-    if (exchange == nil) { ret BROKEN; }
-    ret exchange.stage;
+    if (exchange == nil)                { ret BROKEN; }
+    if (exchange.standing == EMPTY)     { ret IDLE; }
+    if (exchange.standing == HELD_BACK) { ret QUEUED; }
+    val state: calls.State = exchange.call.state;
+    if (state == calls.WRITING)  { ret WRITING; }
+    if (state == calls.READING)  { ret READING; }
+    if (state == calls.HELD)     { ret HELD; }
+    if (state == calls.COMPLETE) { ret COMPLETE; }
+    if (state == calls.BROKEN)   { ret BROKEN; }
+
+    # what it waits for is its connection
+    if (!exchange.call.bound)                                { ret RESOLVING; }
+    if (exchange.connection.state == connection.CONNECTING)  { ret CONNECTING; }
+    if (exchange.connection.state == connection.HANDSHAKING) { ret HANDSHAKING; }
+    ret RESOLVING;
 }
 
 pub fun cause(exchange: *Exchange) Cause {
     if (exchange == nil) { ret CAUSE_PROTOCOL; }
-    ret exchange.cause;
+    ret exchange.call.cause;
 }
 
-# the TLS alert behind a handshake or untrusted failure, while the exchange
-# still holds its connection
+# the TLS alert behind a handshake or untrusted failure
 pub fun tls_failure(exchange: *Exchange) tls_error.Error {
-    if (exchange == nil || exchange.connection == nil) { ret tls_error.OK; }
-    ret origination.failure(exchange.connection.tls);
+    if (exchange == nil) { ret tls_error.OK; }
+    ret exchange.call.alert;
 }
 
 # the response, once `poll` reports OK. valid only while the exchange holds it,
 # until `finish`
 pub fun response(exchange: *Exchange) Response {
-    ret Response{status: exchange.parsed.status, fields: exchange.parsed.fields,
-        body: exchange.parsed.body};
+    ret Response{status: exchange.call.parsed.status, fields: exchange.call.parsed.fields,
+        body: exchange.call.parsed.body, version: exchange.call.version};
 }
 
 # ends the exchange and returns it to idle, at any point. a connection whose
-# response arrived to its end and delimited itself is kept for the next exchange
-# to its host. any other, such as one of a stream given up part way, is
-# closed, and its operations are released on their completions, so an exchange
-# may still be `releasing` afterwards; the next `begin` queues behind that.
+# response arrived to its end is already another exchange's to use. one given up
+# part way takes an HTTP/1.1 connection with it, whose operations are released
+# on their completions, so an exchange may still be `releasing` afterwards; the
+# next `begin` queues behind that. over HTTP/2 only its stream ends.
 pub fun finish(exchange: *Exchange) bool {
     if (exchange == nil || !exchange.live) { ret false; }
-    if (exchange.stage == IDLE)            { ret true; }
-    if (exchange.stage == QUEUED) {
-        exchange.stage = IDLE;
-        ret true;
+    val begun: bool = exchange.standing == BEGUN;
+    exchange.standing = EMPTY;
+    if (begun && exchange.call.bound) {
+        connection.leave(exchange.connection, ?exchange.call, clock.instant());
     }
-    val connection: *Connection = exchange.connection;
-    val complete:   bool        = exchange.stage == COMPLETE;
-    exchange.stage    = IDLE;
-    exchange.expiring = false;
-    if (connection == nil) { ret true; }
-    val keep: bool = complete && exchange.parsed.reusable
-        && !transferring(connection) && !tls_operating(connection)
-        && connection.stream_live;
-    if (keep) {
-        connection.state    = KEPT;
-        connection.exchange = nil;
-        connection.kept_at  = clock.instant();
-        connection.served   = connection.served + 1;
-        exchange.connection = nil;
-        ret true;
-    }
-    exchange.releasing = true;
-    close_connection(connection);
     ret true;
 }
 
-# closes the kept connections that have gone unused past IDLE_NS, so a client
-# that goes quiet gives its sockets and TLS sessions back
+# closes the kept connections that have gone unused past IDLE_NS, and those past
+# MAX_KEPT, so a client that goes quiet gives its sockets and TLS sessions back
 pub fun maintain(client: *Client, now: time.Instant) {
     if (client == nil || !client.live) { ret; }
-    var i: usize = 0;
-    for (i < MAX_CONNECTIONS) {
-        val connection: *Connection = ?client.connections[i];
-        if (connection.state == KEPT
-            && clock.between_ns(connection.kept_at, now) >= IDLE_NS) {
-            close_connection(connection);
+    reap(client);
+    var kept: usize = 0;
+    for {
+        var oldest: *connection.Connection = nil;
+        var value:  *connection.Connection = client.connections;
+        kept = 0;
+        for (value != nil) {
+            if (connection.resting(value)) {
+                kept = kept + 1;
+                if (oldest == nil || time.instant_before(value.rested, oldest.rested)) { oldest = value; }
+            }
+            value = value.next;
         }
-        i = i + 1;
+        if (oldest == nil || (kept <= MAX_KEPT
+            && clock.between_ns(oldest.rested, now) < IDLE_NS)) { ret; }
+        connection.close(oldest, now);
     }
 }
 
 # closes every kept connection
 pub fun close_kept(client: *Client) {
     if (client == nil || !client.live) { ret; }
-    var i: usize = 0;
-    for (i < MAX_CONNECTIONS) {
-        if (client.connections[i].state == KEPT) {
-            close_connection(?client.connections[i]);
-        }
-        i = i + 1;
+    var value: *connection.Connection = client.connections;
+    for (value != nil) {
+        if (connection.resting(value)) { connection.close(value, clock.instant()); }
+        value = value.next;
     }
 }
 
 # every connection is closed and released
 pub fun settled(client: *Client) bool {
     if (client == nil || !client.live) { ret true; }
-    var i: usize = 0;
-    for (i < MAX_CONNECTIONS) {
-        if (client.connections[i].state != FREE) { ret false; }
-        i = i + 1;
-    }
-    ret true;
+    reap(client);
+    ret client.connections == nil;
 }
 
 # closes what is kept and releases the client once every connection has
@@ -1456,27 +899,17 @@ pub fun shutdown(client: *Client) Status {
     if (!client.live)  { ret OK; }
     close_kept(client);
     if (!settled(client)) { ret PENDING; }
-    var i: usize = 0;
-    for (i < MAX_CONNECTIONS) {
-        val connection: *Connection = ?client.connections[i];
-        if (connection.scope_live) {
-            cancel.dnit(?connection.scope);
-            connection.scope_live = false;
-        }
-        i = i + 1;
-    }
-    client.attached = false;
-    client.driver   = nil;
-    client.live     = false;
+    client.attached      = false;
+    client.shared.driver = nil;
+    client.live          = false;
     ret OK;
 }
 
 # releases the exchange. a connection that may still write into its buffers
 # holds it, so an exchange still releasing refuses and is destroyed once idle.
 pub fun destroy_exchange(exchange: *Exchange) bool {
-    if (exchange == nil || !exchange.live) { ret false; }
-    if (!finish(exchange))                 { ret false; }
-    if (exchange.releasing)                { ret false; }
+    if (!finish(exchange))   { ret false; }
+    if (exchange.call.bound) { ret false; }
     exchange.live = false;
     ret true;
 }
@@ -1746,8 +1179,8 @@ fun fixture_destroy(fixture: *Fixture) bool {
 fun advance(fixture: *Fixture, wanted: Stage, limit: usize) bool {
     var i: usize = 0;
     for (i < limit) {
-        if (fixture.engine.stage == wanted || fixture.engine.stage == BROKEN
-            || fixture.engine.stage == COMPLETE) { ret fixture.engine.stage == wanted; }
+        if (stage(?fixture.engine) == wanted || stage(?fixture.engine) == BROKEN
+            || stage(?fixture.engine) == COMPLETE) { ret stage(?fixture.engine) == wanted; }
         turn_fixture(fixture, 10);
         i = i + 1;
     }
@@ -1947,7 +1380,7 @@ test exchange__completes_and_wakes_plane {
     var value: Request = sample_request(fixture_url(?fixture, peer.endpoint.port, "/dir"));
     value.timeout_ns = 10000000000;
     if (begin(?fixture.engine, ?fixture.client, value, clock.instant()) != PENDING
-        || fixture.engine.stage != CONNECTING) {
+        || stage(?fixture.engine) != CONNECTING) {
         fixture_destroy(?fixture);
         peer_close(?peer);
         ret 3;
@@ -2014,7 +1447,7 @@ test exchange__kept_connection_reused_per_host {
     # the chunked response delimited itself, so the connection is kept and
     # the second request to the host is written to it without a connect
     if (begin(?fixture.engine, ?fixture.client, value, clock.instant()) != PENDING
-        || fixture.engine.stage != WRITING
+        || stage(?fixture.engine) != WRITING
         || !peer_answer(?peer, ?fixture, "HTTP/1.1 204 No Content\r\n\r\n")
         || run_until_settled(?fixture, 256) != OK
         || response(?fixture.engine).status != 204 || peer.accepted != 1) {
@@ -2033,7 +1466,7 @@ test exchange__kept_connection_reused_per_host {
         ret 6;
     }
     var rounds: usize = 0;
-    for (rounds < 256 && fixture.engine.stage != CONNECTING) {
+    for (rounds < 256 && stage(?fixture.engine) != CONNECTING) {
         turn_fixture(?fixture, 10);
         rounds = rounds + 1;
     }
@@ -2136,83 +1569,6 @@ test begin__queued_until_release_completes {
     ret 0;
 }
 
-#[testing]
-fun reading(fixture: *Fixture, connection: *Connection) {
-    fixture.engine.stage      = READING;
-    fixture.engine.client     = ?fixture.client;
-    fixture.engine.connection = connection;
-    fixture.engine.queued     = request(method.GET, view.view("http://x/", 9));
-    connection.state          = BUSY;
-    connection.exchange       = ?fixture.engine;
-}
-
-test handle_read__cancelled_with_whole_response {
-    var fixture: Fixture;
-    if (!fixture_make(?fixture)) { ret 1; }
-    # std delivers on a cancelled completion the bytes that landed before the
-    # cancel took effect. a whole response carried by an error completion must
-    # still parse rather than be discarded as a failed read.
-    val length: usize = copy_text(?fixture.response[0],
-        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi");
-    reading(?fixture, ?fixture.client.connections[0]);
-    var completion: io_runtime.Completion;
-    completion.bytes     = length;
-    completion.has_error = true;
-    handle_read(?fixture.engine, completion);
-    if (fixture.engine.stage != COMPLETE
-        || !view.view_eq_str(response(?fixture.engine).body, "hi")) {
-        fixture_destroy(?fixture);
-        ret 2;
-    }
-    if (!fixture_destroy(?fixture)) { ret 3; }
-    ret 0;
-}
-
-test settle__expired_short_read_is_timeout {
-    var fixture: Fixture;
-    if (!fixture_make(?fixture)) { ret 1; }
-    # the exchange gave up with a read in flight. a cancelled completion with a
-    # short transfer settles it as a timeout, the read error notwithstanding.
-    val connection: *Connection = ?fixture.client.connections[0];
-    reading(?fixture, connection);
-    fixture.engine.expiring         = true;
-    connection.outstanding[OP_READ] = true;
-    var completion: io_runtime.Completion;
-    completion.bytes     = 0;
-    completion.has_error = true;
-    settle((connection)::ptr, OP_READ, completion);
-    if (fixture.engine.stage != BROKEN || fixture.engine.cause != CAUSE_TIMEOUT
-        || fixture.engine.expiring || !wake.pending(?fixture.wakes)) {
-        fixture_destroy(?fixture);
-        ret 2;
-    }
-    if (!fixture_destroy(?fixture)) { ret 3; }
-    ret 0;
-}
-
-test handle_write__cancelled_full_write_counts_sent {
-    var fixture: Fixture;
-    if (!fixture_make(?fixture)) { ret 1; }
-    # a request fully written and then cancelled has been sent: the bytes are
-    # accounted before the error is weighed, so it is not mistaken for a short
-    # write that must be reissued.
-    reading(?fixture, ?fixture.client.connections[0]);
-    fixture.engine.stage        = WRITING;
-    fixture.engine.request_len  = 32;
-    fixture.engine.request_sent = 0;
-    var completion: io_runtime.Completion;
-    completion.bytes     = 32;
-    completion.has_error = true;
-    handle_write(?fixture.engine, completion);
-    if (fixture.engine.request_sent != 32
-        || (fixture.engine.stage == BROKEN && fixture.engine.cause == CAUSE_WRITE)) {
-        fixture_destroy(?fixture);
-        ret 2;
-    }
-    if (!fixture_destroy(?fixture)) { ret 3; }
-    ret 0;
-}
-
 # a client and one local peer, over cleartext or TLS, so a stream is held to the
 # same behaviour on both. the monotonic clock is frozen and passes only by `pass`
 #[testing]
@@ -2254,10 +1610,10 @@ fun pass(ms: i32) {
 
 # turns until the peer's own tls operation has settled
 #[testing]
-fun duplex_settle(d: *Duplex) bool {
+fun duplex_settle(d: *Duplex, lane: origination.Lane) bool {
     var rounds: usize = 0;
     for (rounds < 256) {
-        val status: origination.Status = origination.poll(d.tls);
+        val status: origination.Status = origination.poll(d.tls, lane);
         if (status != origination.PENDING) { ret status == origination.OK; }
         turn_fixture(?d.fixture, 10);
         rounds = rounds + 1;
@@ -2279,7 +1635,9 @@ fun duplex_secure(d: *Duplex) bool {
     d.peer.stream   = adopted.ok;
     d.peer.live     = true;
     d.peer.accepted = d.peer.accepted + 1;
-    ret tls_peer.serve(?d.tls, ?d.fixture.driver, ?d.peer.stream) && duplex_settle(d);
+    ret tls_peer.serve(?d.tls, ?d.fixture.driver, ?d.peer.stream,
+        origination.Offer{http11: true})
+        && duplex_settle(d, origination.WRITING);
 }
 
 # begins `value` at the peer, and has the peer read its head. a first request
@@ -2302,8 +1660,9 @@ fun duplex_begin(d: *Duplex, value: Request) bool {
     for (total < 4 || received[total - 1] != '\n' || received[total - 3] != '\n') {
         if (d.secure) {
             if (origination.start_read(d.tls, ?received[total], 1024 - total) != origination.PENDING
-                || !duplex_settle(d) || origination.transferred(d.tls) == 0) { ret false; }
-            total = total + origination.transferred(d.tls);
+                || !duplex_settle(d, origination.READING)
+                || origination.transferred(d.tls, origination.READING) == 0) { ret false; }
+            total = total + origination.transferred(d.tls, origination.READING);
             cnt;
         }
         turn_fixture(?d.fixture, 10);
@@ -2319,7 +1678,8 @@ fun duplex_begin(d: *Duplex, value: Request) bool {
 #[testing]
 fun duplex_send(d: *Duplex, bytes: *u8, count: usize) bool {
     if (d.secure) {
-        ret origination.start_write(d.tls, bytes, count) == origination.PENDING && duplex_settle(d);
+        ret origination.start_write(d.tls, bytes, count) == origination.PENDING
+            && duplex_settle(d, origination.WRITING);
     }
     val wrote: res[usize, io_error.Error] = tcp.stream_write(?d.peer.stream, bytes, count);
     ret (sel wrote.ok) && wrote.ok == count;
@@ -2334,7 +1694,7 @@ fun duplex_text(d: *Duplex, text: str) bool {
 #[testing]
 fun duplex_end(d: *Duplex, clean: bool) bool {
     if (d.secure && clean) {
-        ret origination.start_end(d.tls) == origination.PENDING && duplex_settle(d);
+        ret origination.start_end(d.tls) == origination.PENDING && duplex_settle(d, origination.WRITING);
     }
     val ended: err[io_error.Error] = tcp.stream_shutdown(?d.peer.stream, 1);
     ret sel ended.ok;
@@ -2365,10 +1725,22 @@ fun duplex_expect(d: *Duplex, text: str) bool {
     ret at == str_len(text);
 }
 
+# whether a connection is kept for the origin of the fixture's last request
+#[testing]
+fun kept_for(fixture: *Fixture) bool {
+    var value: *connection.Connection = fixture.client.connections;
+    for (value != nil) {
+        if (connection.resting(value)
+            && origins.is(?value.plan.origin, fixture.engine.call.target)) { ret true; }
+        value = value.next;
+    }
+    ret false;
+}
+
 #[testing]
 fun reading_nothing(d: *Duplex) bool {
-    val connection: *Connection = d.fixture.engine.connection;
-    ret stage(?d.fixture.engine) == HELD && !transferring(connection) && !tls_operating(connection);
+    ret stage(?d.fixture.engine) == HELD
+        && !pipe.busy(?d.fixture.engine.connection.line, pipe.READ);
 }
 
 #[testing]
@@ -2394,7 +1766,8 @@ fun endless(secure: bool) i32 {
     # the head alone makes the response readable, and polls as ready from then on
     if (run_until_settled(?d.fixture, 256) != OK || !reading_nothing(?d)) { ret 3; }
     val answer: Response = response(?d.fixture.engine);
-    if (answer.status != 200 || answer.fields.len != 1 || answer.body.len != 0) { ret 4; }
+    if (answer.status != 200 || answer.fields.len != 1 || answer.body.len != 0
+        || answer.version != version.HTTP11) { ret 4; }
     var piece: view.View;
     if (body(?d.fixture.engine, clock.instant(), ?piece) != PENDING || piece.len != 0) { ret 5; }
     if (poll(?d.fixture.engine, clock.instant()) != OK)                                { ret 6; }
@@ -2403,9 +1776,9 @@ fun endless(secure: bool) i32 {
     if (!duplex_text(?d, "data: 2\n\n") || !duplex_expect(?d, "data: 2\n\n")) { ret 8; }
 
     # given up part way, its connection carries nothing further
-    if (!finish(?d.fixture.engine) || kept_for(?d.fixture.client, d.fixture.engine.target) != nil) { ret 9; }
-    if (body(?d.fixture.engine, clock.instant(), ?piece) != INVALID)                               { ret 10; }
-    if (!duplex_destroy(?d))                                                                       { ret 11; }
+    if (!finish(?d.fixture.engine) || kept_for(?d.fixture))          { ret 9; }
+    if (body(?d.fixture.engine, clock.instant(), ?piece) != INVALID) { ret 10; }
+    if (!duplex_destroy(?d))                                         { ret 11; }
     ret 0;
 }
 
@@ -2493,7 +1866,7 @@ fun long(secure: bool) i32 {
         if (status != END || at != 8000)    { ret code + 4; }
         if (duplex_next(?d, ?piece) != END) { ret code + 5; }
         finish(?d.fixture.engine);
-        val kept: bool = kept_for(?d.fixture.client, d.fixture.engine.target) != nil;
+        val kept: bool = kept_for(?d.fixture);
         if (kept != (framing != BY_CLOSE)) { ret code + 6; }
         framing = framing + 1;
     }
@@ -2598,7 +1971,7 @@ fun silent_peer(secure: bool) i32 {
     if (body(?d.fixture.engine, clock.instant(), ?piece) != PENDING) { ret 4; }
     pass(4000);
     turn_fixture(?d.fixture, 10);
-    if (body(?d.fixture.engine, clock.instant(), ?piece) != PENDING || d.fixture.engine.expiring) { ret 5; }
+    if (body(?d.fixture.engine, clock.instant(), ?piece) != PENDING) { ret 5; }
     pass(2000);
     if (duplex_next(?d, ?piece) != FAILED || cause(?d.fixture.engine) != CAUSE_TIMEOUT) { ret 6; }
     if (!duplex_destroy(?d))                                                            { ret 7; }

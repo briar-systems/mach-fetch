@@ -1,0 +1,188 @@
+# what a client has learned of the origins it reached
+#
+# which version an origin speaks is known only once it has been asked, and it
+# decides how the next connections to it are made: exchanges begun at once wait
+# for one connection where an origin takes many on each, and each open their own
+# where it takes one. what is known is a hint. it is bounded, it expires, and an
+# origin that has changed is only met less well until it is learned again.
+
+use fetch.client.version;
+use fetch.client.wire;
+use fetch.clock;
+use std.chrono.time;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+use std.types.view;
+
+# the origins remembered, of which the one unused longest is forgotten first
+val MAX_KNOWN: usize = 32;
+# how long what was learned is believed
+val KNOWN_NS: u64 = 600000000000;
+
+# an origin: where a url's requests go, which is also what a certificate and a
+# kept connection are for
+# ---
+# host:     the host as the url writes it
+# host_len: its length
+# port:     the port
+# secure:   the scheme is https
+pub rec Key {
+    host:     [wire.MAX_HOST_BYTES]u8;
+    host_len: usize;
+    port:     u16;
+    secure:   bool;
+}
+
+pub fun key(output: *Key, target: wire.Target) {
+    memory.raw_copy((?output.host[0])::ptr, target.host.data::ptr, target.host.len);
+    output.host_len = target.host.len;
+    output.port     = target.port;
+    output.secure   = target.secure;
+}
+
+# whether two names are the same host, in which case does not count
+pub fun same_host(stored: *u8, stored_len: usize, host: view.View) bool {
+    if (stored_len != host.len) { ret false; }
+    var i: usize = 0;
+    for (i < host.len) {
+        var a: u8 = stored[i];
+        var b: u8 = host.data[i];
+        if (a >= 'A' && a <= 'Z') { a = a + 32; }
+        if (b >= 'A' && b <= 'Z') { b = b + 32; }
+        if (a != b)               { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether `target` is at this origin
+pub fun is(origin: *Key, target: wire.Target) bool {
+    ret origin.port == target.port && origin.secure == target.secure
+        && same_host(?origin.host[0], origin.host_len, target.host);
+}
+
+pub fun host_of(origin: *Key) view.View {
+    ret view.view(?origin.host[0], origin.host_len);
+}
+
+# ---
+# origin:  the origin
+# speaks:  the version it was found to speak, ANY for an entry not in use
+# learned: when
+# used:    the use it was last put to, counted over the table
+rec Known {
+    origin:  Key;
+    speaks:  version.Version;
+    learned: time.Instant;
+    used:    u64;
+}
+
+pub rec Table {
+    entries: [MAX_KNOWN]Known;
+    uses:    u64;
+}
+
+pub fun clear(table: *Table) {
+    var i: usize = 0;
+    for (i < MAX_KNOWN) {
+        table.entries[i].speaks = version.ANY;
+        table.entries[i].used   = 0;
+        i                       = i + 1;
+    }
+    table.uses = 0;
+}
+
+fun find(table: *Table, host: view.View, port: u16, secure: bool) *Known {
+    var i: usize = 0;
+    for (i < MAX_KNOWN) {
+        val origin: *Key = ?table.entries[i].origin;
+        if (table.entries[i].speaks != version.ANY && origin.port == port
+            && origin.secure == secure && same_host(?origin.host[0], origin.host_len, host)) {
+            ret ?table.entries[i];
+        }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# what an origin speaks, as far as is known
+pub fun speaks(table: *Table, target: wire.Target, now: time.Instant) version.Version {
+    val known: *Known = find(table, target.host, target.port, target.secure);
+    if (known == nil || clock.between_ns(known.learned, now) >= KNOWN_NS) { ret version.ANY; }
+    table.uses = table.uses + 1;
+    known.used = table.uses;
+    ret known.speaks;
+}
+
+# note what an origin was found to speak
+pub fun learn(table: *Table, origin: *Key, what: version.Version, now: time.Instant) {
+    var known: *Known = find(table, host_of(origin), origin.port, origin.secure);
+    if (known == nil) {
+        known = ?table.entries[0];
+        var i: usize = 1;
+        for (i < MAX_KNOWN) {
+            if (table.entries[i].used < known.used) { known = ?table.entries[i]; }
+            i = i + 1;
+        }
+        known.origin = @origin;
+    }
+    table.uses    = table.uses + 1;
+    known.used    = table.uses;
+    known.speaks  = what;
+    known.learned = now;
+}
+
+#[testing]
+fun at(text: str) wire.Target {
+    var target: wire.Target;
+    wire.split_url(view.view(text, str_len(text)), ?target);
+    ret target;
+}
+
+#[testing]
+fun learn_at(table: *Table, target: wire.Target, what: version.Version, now: time.Instant) {
+    var origin: Key;
+    key(?origin, target);
+    learn(table, ?origin, what, now);
+}
+
+test speaks__until_it_is_too_old {
+    var table: Table;
+    val began: time.Instant = time.Instant{sec: 100, nsec: 0};
+    clear(?table);
+    if (speaks(?table, at("https://a.test/"), began) != version.ANY) { ret 1; }
+    learn_at(?table, at("https://a.test/"), version.HTTP2, began);
+    if (speaks(?table, at("https://A.test/other"), began) != version.HTTP2)                 { ret 2; }
+    if (speaks(?table, at("http://a.test/"), began) != version.ANY)                         { ret 3; }
+    if (speaks(?table, at("https://a.test:444/"), began) != version.ANY)                    { ret 4; }
+    if (speaks(?table, at("https://a.test/"), clock.after(began, KNOWN_NS)) != version.ANY) { ret 5; }
+    learn_at(?table, at("https://a.test/"), version.HTTP11, clock.after(began, KNOWN_NS));
+    if (speaks(?table, at("https://a.test/"), clock.after(began, KNOWN_NS + 1)) != version.HTTP11) { ret 6; }
+}
+
+test learn__forgets_the_origin_unused_longest {
+    var table: Table;
+    val now:   time.Instant = time.Instant{sec: 100, nsec: 0};
+    var url:   [16]u8       = "https://a0.test/";
+    clear(?table);
+    learn_at(?table, at("https://kept.test/"), version.HTTP2, now);
+    var i: usize = 0;
+    for (i < MAX_KNOWN) {
+        url[8] = 'a' + (i % 10)::u8;
+        url[9] = '0' + (i / 10)::u8;
+        var target: wire.Target;
+        wire.split_url(view.view(?url[0], 16), ?target);
+        learn_at(?table, target, version.HTTP11, now);
+        if (speaks(?table, at("https://kept.test/"), now) != version.HTTP2) { ret 1; }
+        i = i + 1;
+    }
+    if (speaks(?table, at("https://a0.test/"), now) != version.ANY)    { ret 2; }
+    if (speaks(?table, at("https://b0.test/"), now) != version.HTTP11) { ret 3; }
+}

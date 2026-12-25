@@ -1,0 +1,37 @@
+# why an exchange failed
+#
+# each cause is its own answer, so a caller can tell a peer that was too slow
+# from one that sent too much from one it must not trust. they are the same over
+# every version of http.
+
+pub def Cause: u8;
+pub val NONE: Cause = 0;
+# the url's host did not resolve, or the url is not http or https
+pub val ADDRESS: Cause = 1;
+pub val CONNECT: Cause = 2;
+pub val WRITE:   Cause = 3;
+# the connection was lost, or the peer gave up on the response
+pub val READ: Cause = 4;
+# the response was not one the codec accepts, or was cut short
+pub val PROTOCOL: Cause = 5;
+# the response was larger than the request's limit, or a whole one than the
+# response buffer
+pub val TOO_LARGE: Cause = 6;
+# the exchange did not complete before its deadline, or its peer went silent
+# for the idle timeout
+pub val TIMEOUT: Cause = 7;
+# an https request on a client with no anchors to verify it against
+pub val TRUST: Cause = 9;
+# the TLS handshake failed for a reason other than the peer's certificate
+pub val HANDSHAKE: Cause = 10;
+# the peer's certificate chain did not verify against the anchors, or did not
+# name the host
+pub val UNTRUSTED: Cause = 11;
+# the request is not one the client sends: a field it owns, an invalid field,
+# a body on a get, or a head longer than the request buffer holds
+pub val REQUEST: Cause = 12;
+# there is no memory for another connection, or every TLS session in the process
+# is in use
+pub val CAPACITY: Cause = 13;
+# the version of http the request asks for is not one its origin speaks
+pub val VERSION: Cause = 14;

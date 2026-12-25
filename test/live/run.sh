@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# run the client against a hedge: HEDGE_BINARY=<path> test/live/run.sh
+set -eu
+cd "$(dirname "$0")"
+
+binary="${HEDGE_BINARY:?the hedge to run against}"
+port="${PORT:-19443}"
+work="$(mktemp -d)"
+server=""
+trap '[ -z "$server" ] || kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+mach build . -p "${PROFILE:-debug}"
+
+# a root and a leaf for localhost, which it signs
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -subj "/CN=mach-fetch live root" -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign" \
+    -keyout "$work/root.key" -out "$work/root.pem" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" \
+    -keyout "$work/leaf.key" -out "$work/leaf.csr" 2>/dev/null
+printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature" \
+    "extendedKeyUsage=serverAuth" "subjectAltName=DNS:localhost" >"$work/leaf.ext"
+openssl x509 -req -in "$work/leaf.csr" -CA "$work/root.pem" -CAkey "$work/root.key" -days 2 \
+    -extfile "$work/leaf.ext" -out "$work/leaf.pem" 2>/dev/null
+chmod 600 "$work"/*.key
+
+# files whose byte at n is the n-th letter, over and over
+mkdir "$work/content"
+write() {
+    yes abcdefghijklmnopqrstuvwxyz | tr -d '\n' | head -c "$2" >"$work/content/$1" || true
+}
+write 1k 1024
+write 64k 65536
+write 4m 4194304
+
+cat >"$work/hedge.toml" <<EOF
+[server]
+name = "live"
+[telemetry]
+logs = false
+traces = false
+[[listener]]
+name = "cleartext"
+address = "127.0.0.1:$((port + 1))"
+protocols = ["http/1.1", "h2"]
+[[listener]]
+name = "secure"
+address = "127.0.0.1:$port"
+protocols = ["http/1.1", "h2"]
+tls = "live"
+[[listener]]
+name = "quic"
+address = "127.0.0.1:$port"
+transport = "quic"
+protocols = ["h3"]
+tls = "live"
+[tls.live]
+identity = [{ server_name = "localhost", certificate = "$work/leaf.pem", key = "$work/leaf.key" }]
+default = "localhost"
+[host.secure]
+listener = "secure"
+server_name = "localhost"
+[host.cleartext]
+listener = "cleartext"
+server_name = "localhost"
+[host.quic]
+listener = "quic"
+server_name = "localhost"
+[service.files]
+kind = "static"
+root = "$work/content"
+[[route]]
+name = "files"
+host = "secure"
+path = "/**"
+service = "files"
+EOF
+
+"$binary" "$work/hedge.toml" >"$work/hedge.log" 2>&1 &
+server=$!
+for _ in $(seq 50); do
+    grep -q 'hedge: ready' "$work/hedge.log" && break
+    sleep 0.1
+done
+grep -q 'hedge: ready' "$work/hedge.log" || { cat "$work/hedge.log"; exit 1; }
+
+failed=0
+leg() {
+    echo "== $1, asking for $2, over HTTP/$3"
+    timeout 120 "out/linux-x86_64/${PROFILE:-debug}/bin/live" "$1" "$work/root.pem" "$2" "$3" || failed=1
+}
+leg "https://localhost:$port" any 2
+leg "https://localhost:$port" 1 1
+leg "https://localhost:$port" 2 2
+leg "http://localhost:$((port + 1))" any 1
+leg "http://localhost:$((port + 1))" 2 2
+exit $failed

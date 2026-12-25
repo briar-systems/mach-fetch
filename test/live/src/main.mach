@@ -1,0 +1,253 @@
+# this library against a real server
+#
+# run.sh starts a hedge and calls this once for each way to reach it, with
+#
+#   live <base url> <anchors.pem> <any|1|2> <1|2>
+#
+# the version to ask for, and the one that every response has to have come over.
+# it ends with 0 when each check held, and names those that did not.
+
+use fetch.client;
+use fetch.client.version;
+use fetch.clock;
+use http.core.field;
+use http.core.method;
+use std.allocator;
+use std.allocator.page;
+use std.args;
+use std.print;
+use std.runtime;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view;
+use tls.cert.bundle;
+
+val EXCHANGES: usize = 12;
+val WINDOW:    usize = 65536;
+
+# one exchange with its storage
+# ---
+# received: how many bytes of the body have come
+# wrong:    some byte of it was not the one the file has there
+# done:     the exchange has ended, one way or the other
+rec Slot {
+    request:  [4096]u8;
+    response: [65536]u8;
+    items:    [64]field.Field;
+    url:      [128]u8;
+    received: usize;
+    wrong:    bool;
+    done:     bool;
+    exchange: client.Exchange;
+}
+
+var loop:   client.Loop;
+var slots:  [12]Slot;
+var upload: [3000000]u8;
+
+var base:   str;
+var asked:  version.Version;
+var spoken: version.Version;
+var failed: usize;
+
+fun check(name: str, held: bool) {
+    if (held) {
+        print.printlnf("ok      {}", name);
+        ret;
+    }
+    print.printlnf("FAILED  {}", name);
+    failed = failed + 1;
+}
+
+fun url(slot: *Slot, path: str) view.View {
+    var at: usize = 0;
+    var i:  usize = 0;
+    for (base[i] != 0) {
+        slot.url[at] = base[i];
+        at           = at + 1;
+        i            = i + 1;
+    }
+    i = 0;
+    for (path[i] != 0) {
+        slot.url[at] = path[i];
+        at           = at + 1;
+        i            = i + 1;
+    }
+    ret view.view(?slot.url[0], at);
+}
+
+fun ask(slot: *Slot, kind: method.Kind, path: str) client.Request {
+    var value: client.Request = client.request(kind, url(slot, path));
+    value.version    = asked;
+    value.timeout_ns = 20000000000;
+    ret value;
+}
+
+# the byte the files have at an offset, as run.sh writes them
+fun expected(at: usize) u8 {
+    ret 'a' + (at % 26)::u8;
+}
+
+fun holds(piece: view.View, from: usize) bool {
+    var i: usize = 0;
+    for (i < piece.len) {
+        if (piece.data[i] != expected(from + i)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether a whole response is what it should be
+fun answers(slot: *Slot, code: u16, length: usize) bool {
+    val value: client.Response = client.response(?slot.exchange);
+    ret value.status::u16 == code && value.version == spoken && value.body.len == length
+        && holds(value.body, 0);
+}
+
+fun one(kind: method.Kind, path: str, code: u16, length: usize) bool {
+    val slot:   *Slot         = ?slots[0];
+    val status: client.Status = client.fetch(?loop, ?slot.exchange, ask(slot, kind, path));
+    val held:   bool          = status == client.OK && answers(slot, code, length);
+    client.finish(?slot.exchange);
+    ret held;
+}
+
+# read what every exchange has, until all have ended
+fun read_all(length: usize) bool {
+    var left: usize = EXCHANGES;
+    for (left != 0) {
+        client.turn(?loop, 50);
+        left = 0;
+        var i: usize = 0;
+        for (i < EXCHANGES) {
+            val slot:   *Slot         = ?slots[i];
+            var piece:  view.View;
+            var status: client.Status = client.PENDING;
+            if (!slot.done) { status = client.body(?slot.exchange, clock.instant(), ?piece); }
+            for (status == client.OK) {
+                if (!holds(piece, slot.received)) { slot.wrong = true; }
+                slot.received = slot.received + piece.len;
+                status        = client.body(?slot.exchange, clock.instant(), ?piece);
+            }
+            if (status == client.END || status == client.FAILED) { slot.done = true; }
+            if (!slot.done)                                      { left = left + 1; }
+            i = i + 1;
+        }
+    }
+    var i: usize = 0;
+    for (i < EXCHANGES) {
+        val slot: *Slot = ?slots[i];
+        if (slot.wrong || slot.received != length || client.cause(?slot.exchange) != client.CAUSE_NONE
+            || client.response(?slot.exchange).version != spoken) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+fun together(path: str, length: usize) bool {
+    var i: usize = 0;
+    for (i < EXCHANGES) {
+        val slot: *Slot = ?slots[i];
+        slot.received = 0;
+        slot.wrong    = false;
+        slot.done     = false;
+        var value: client.Request = ask(slot, method.GET, path);
+        value.streamed           = true;
+        value.max_response_bytes = 0;
+        if (client.begin(?slot.exchange, ?loop.client, value, clock.instant()) != client.PENDING) { ret false; }
+        i = i + 1;
+    }
+    val held: bool = read_all(length);
+    i = 0;
+    for (i < EXCHANGES) {
+        client.finish(?slots[i].exchange);
+        i = i + 1;
+    }
+    ret held;
+}
+
+fun refused_upload() bool {
+    val slot:  *Slot          = ?slots[0];
+    var value: client.Request = ask(slot, method.POST, "/1k");
+    value.body = view.view(?upload[0], $length_of(upload));
+    val status: client.Status   = client.fetch(?loop, ?slot.exchange, value);
+    val answer: client.Response = client.response(?slot.exchange);
+    val held:   bool            = status == client.OK && answer.status::u16 == 405 && answer.version == spoken;
+    client.finish(?slot.exchange);
+    ret held;
+}
+
+fun abandoned() bool {
+    val slot:  *Slot          = ?slots[0];
+    var value: client.Request = ask(slot, method.GET, "/4m");
+    var piece: view.View;
+    value.streamed           = true;
+    value.max_response_bytes = 0;
+    if (client.fetch(?loop, ?slot.exchange, value) != client.OK
+        || client.fetch_body(?loop, ?slot.exchange, ?piece) != client.OK) { ret false; }
+    client.finish(?slot.exchange);
+    ret one(method.GET, "/1k", 200, 1024);
+}
+
+fun many(count: usize) bool {
+    var i: usize = 0;
+    for (i < count) {
+        if (!one(method.GET, "/1k", 200, 1024)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+fun version_of(text: str) version.Version {
+    if (text[0] == '1') { ret version.HTTP11; }
+    if (text[0] == '2') { ret version.HTTP2; }
+    ret version.ANY;
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    if (argc != 5) { ret 2; }
+    base   = argv[1];
+    asked  = version_of(argv[3]);
+    spoken = version_of(argv[4]);
+
+    var pages: allocator.Allocator;
+    var trust: bundle.Loaded;
+    page.make(?pages);
+    if (bundle.load(?pages, argv[2], ?trust) != bundle.OK) { ret 3; }
+    if (!client.open_loop(?loop, ?trust.bundle.store))     { ret 4; }
+    var i: usize = 0;
+    for (i < EXCHANGES) {
+        val slot: *Slot = ?slots[i];
+        if (!client.make_exchange(?slot.exchange, ?slot.request[0], 4096, ?slot.response[0], WINDOW,
+            ?slot.items[0], 64, field.limits(64, 16384, 128, 4096))) { ret 5; }
+        i = i + 1;
+    }
+
+    check("a small file", one(method.GET, "/1k", 200, 1024));
+    check("a file as long as the buffer", one(method.GET, "/64k", 200, 65536));
+    check("a head request", one(method.HEAD, "/64k", 200, 0));
+    check("2000 in turn", many(2000));
+    check("12 small ones at once", together("/1k", 1024));
+    check("12 of 4 MiB at once", together("/4m", 4194304));
+    check("a long upload that is refused", refused_upload());
+    check("a response given up", abandoned());
+
+    i = 0;
+    for (i < EXCHANGES) {
+        client.finish(?slots[i].exchange);
+        i = i + 1;
+    }
+    var status: client.Status = client.PENDING;
+    i = 0;
+    for (status == client.PENDING && i < 200) {
+        status = client.close_loop(?loop);
+        i      = i + 1;
+    }
+    check("everything given back", status == client.OK);
+    if (failed != 0) { ret 1; }
+    ret 0;
+}
