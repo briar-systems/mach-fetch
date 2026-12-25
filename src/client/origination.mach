@@ -370,6 +370,7 @@ pub fun release(handle: Handle) bool {
         if (!tls_client.destroy(?sessions[index].engine)) { ret false; }
         sessions[index].engine_started = false;
     }
+    proposal.drop(?sessions[index].proposal);
     if (!drop_scope(index, READING) || !drop_scope(index, WRITING)) { ret false; }
     if (sessions[index].root_live) {
         if (!operation_ok(cancel.dnit(?sessions[index].root))) { ret false; }
@@ -384,11 +385,10 @@ pub fun release(handle: Handle) bool {
 }
 
 # begins one TLS connection over `lower`, which reaches the peer already and stays as
-# it is until the session is released. `trust` is the anchor set the peer is verified against; without one
-# there is nothing to verify against and the connection is refused. the
-# handshake runs in the write lane.
+# it is until the session is released. without anchors there is nothing to verify the
+# peer against and the connection is refused. the handshake runs in the write lane.
 pub fun begin(output: *Handle, lower: *tls_transport.Transport,
-    server_name: view.View, trust: *cert.TrustStore, offer: proposal.Offer, owner: ptr,
+    peer: proposal.Peer, offer: proposal.Offer, owner: ptr,
     notify: NotifyFun) Status {
     if (output == nil || lower == nil || owner == nil
         || notify::usize == 0) { ret INVALID; }
@@ -401,7 +401,7 @@ pub fun begin(output: *Handle, lower: *tls_transport.Transport,
     value.notify  = notify;
     value.binding = io_route.make((value)::ptr, settle, index);
     clear_session(index);
-    if (!proposal.make(?sessions[index].proposal, server_name, trust, offer)
+    if (!proposal.make(?sessions[index].proposal, peer, offer)
         || !open_memory(index, (index::u64 << 32) | handle.generation::u64)) {
         release(handle);
         ret FAILED;
@@ -527,6 +527,12 @@ pub fun peer_closed(handle: Handle) bool {
     val value: tls_stream.Snapshot = tls_stream.snapshot(
         ?sessions[handle.index].stream);
     ret value.peer_closed || value.state == tls_stream.CLOSED;
+}
+
+# whether an established session resumed an earlier one, so that no certificate was sent
+pub fun resumed(handle: Handle) bool {
+    val value: *Channel = entry(handle);
+    ret value != nil && value.established && sessions[handle.index].stream.core13.resumed;
 }
 
 pub fun operating(handle: Handle, lane: Lane) bool {

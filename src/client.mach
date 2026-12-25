@@ -55,6 +55,7 @@ use fetch.client.proposal;
 use fetch.client.proxy;
 use fetch.client.redirect;
 use fetch.client.retry;
+use fetch.client.tickets;
 use urls: fetch.client.url;
 use fetch.client.version;
 use fetch.client.wire;
@@ -428,6 +429,8 @@ pub fun make(client: *Client, addresses: Addresses) bool {
     client.shared.plane     = wake.no_waker();
     client.shared.addresses = addresses;
     client.shared.trust     = nil;
+    client.shared.album     = tickets.open_album();
+    client.shared.resumed   = 0;
     origins.clear(?client.shared.known);
     client.connections = nil;
     client.user_agent  = view.view(USER_AGENT, str_len(USER_AGENT));
@@ -470,17 +473,27 @@ pub fun set_addresses(client: *Client, addresses: Addresses) bool {
 }
 
 # the anchors every https peer is verified against. they stay alive and
-# unchanged while the client can reach a peer.
+# unchanged while the client can reach a peer. what peers gave to resume with was
+# given under the anchors before, so it is forgotten.
 pub fun set_trust(client: *Client, trust: *cert.TrustStore) bool {
     if (client == nil || !client.live)  { ret false; }
     if (trust != nil && trust.len == 0) { ret false; }
     client.shared.trust = trust;
+    tickets.close_album(client.shared.album);
+    client.shared.album = tickets.open_album();
     ret true;
 }
 
 pub fun trusts(client: *Client) usize {
     if (client == nil || client.shared.trust == nil) { ret 0; }
     ret client.shared.trust.len;
+}
+
+# how many of the client's connections resumed an earlier one with their origin, which
+# spares both sides the certificate and its verification
+pub fun resumptions(client: *Client) u64 {
+    if (client == nil) { ret 0; }
+    ret client.shared.resumed;
 }
 
 # the user-agent the client sends when a request carries none. the bytes stay
@@ -1139,6 +1152,7 @@ pub fun shutdown(client: *Client) Status {
     if (!client.live)  { ret OK; }
     close_kept(client);
     if (!settled(client)) { ret PENDING; }
+    tickets.close_album(client.shared.album);
     client.attached      = false;
     client.shared.driver = nil;
     client.live          = false;

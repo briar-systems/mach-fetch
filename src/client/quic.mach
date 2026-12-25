@@ -148,24 +148,32 @@ pub fun fund(budgets: *memory.Budgets, limits: Limits) {
 # begin a connection, whose first packet is then there to generate
 # ---
 # quic:     the connection, zeroed or finished
-# name:     the name the peer's certificate has to be for
-# trust:    the anchors it is verified against
+# origin:   whom it is with
 # local:    where its packets come from
 # peer:     where they go
 # limits:   what it may use
 # borrower: lends it memory, and the lanes after QUIC's to whoever has it
 # now:      the time
 # ret:      cause.NONE, or why it cannot begin. it is finished then too
-pub fun begin(quic: *Quic, name: view.View, trust: *cert.TrustStore, local: ip.Endpoint,
-    peer: ip.Endpoint, limits: Limits, borrower: *memory.Borrower, now: time.Instant) cause.Cause {
-    if (!proposal.make(?quic.proposal, name, trust, proposal.Offer{h3: true})) { ret cause.HANDSHAKE; }
-    if (!fill_id(?quic.local_id[0]) || !fill_id(?quic.peer_id[0]))             { ret cause.CAPACITY; }
+pub fun begin(quic: *Quic, origin: proposal.Peer, local: ip.Endpoint, peer: ip.Endpoint,
+    limits: Limits, borrower: *memory.Borrower, now: time.Instant) cause.Cause {
+    if (!proposal.make(?quic.proposal, origin, proposal.Offer{h3: true})) { ret cause.HANDSHAKE; }
+    if (!fill_id(?quic.local_id[0]) || !fill_id(?quic.peer_id[0])) {
+        finish(quic);
+        ret cause.CAPACITY;
+    }
     var config:  assembly.Config                   = configure(quic, local, peer, limits, ?borrower.budgets);
     val encoded: transport_parameters.EncodeResult = assembly.encode_parameters(?config,
         qt.CLIENT, ?quic.parameters[0], PARAMETER_BYTES);
-    if (!encoded.ok) { ret cause.HANDSHAKE; }
+    if (!encoded.ok) {
+        finish(quic);
+        ret cause.HANDSHAKE;
+    }
 
-    if (!operation_ok(cancel.make_root(?quic.scope, opt[time.Instant].none{}))) { ret cause.CAPACITY; }
+    if (!operation_ok(cancel.make_root(?quic.scope, opt[time.Instant].none{}))) {
+        finish(quic);
+        ret cause.CAPACITY;
+    }
     quic.scope_live = true;
     quic.tls_live   = tls_client.init(?quic.tls, ?quic.proposal.configuration,
         assembly.tls_lease(?quic.engine),
@@ -197,6 +205,11 @@ pub fun state(quic: *Quic) State {
 # how TLS failed, or tls_error.OK
 pub fun alert(quic: *Quic) tls_error.Error {
     ret quic.engine.handshake.tls_error::tls_error.Error;
+}
+
+# whether an open connection resumed an earlier one, so that no certificate was sent
+pub fun resumed(quic: *Quic) bool {
+    ret quic.engine.handshake.tls_established.resumed;
 }
 
 # take a packet from the peer
@@ -268,6 +281,7 @@ pub fun finish(quic: *Quic) bool {
         tls_client.destroy(?quic.tls);
         quic.tls_live = false;
     }
+    proposal.drop(?quic.proposal);
     if (quic.scope_live) {
         if (!operation_ok(cancel.dnit(?quic.scope))) { ret false; }
         quic.scope_live = false;
