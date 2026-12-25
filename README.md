@@ -104,6 +104,29 @@ ask.retries   = retry.up_to(3);
   buffer, beside the request itself.
 
 
+## Proxies
+
+A client goes through a proxy once it is given one, and looks for none by itself.
+
+```mach
+var proxies: proxy.Proxies;
+if (!proxy.from_environment(?proxies))                   { ret 5; }
+if (!client.set_proxies(client.client(?loop), ?proxies)) { ret 6; }
+```
+
+- **Which one.** `Proxies` has one for `http` origins, one for `https` origins and
+  a list of hosts reached without. `from_environment` reads `http_proxy`,
+  `https_proxy`, `all_proxy` and `no_proxy`, as curl does. `make`, `basic` and
+  `except` build the same by hand.
+- **How.** An `https` origin is reached through a tunnel, and verified and spoken
+  to as if there were no proxy between, so the proxy sees its name and nothing
+  else. A request to an `http` origin is handed to the proxy itself. HTTP/3 does
+  not go through one. The proxy's own url may be `https`, and is then verified
+  against the same anchors.
+- **Refusals.** A proxy that opens no tunnel fails the exchange with `CAUSE_PROXY`,
+  and `proxy_status` has what it answered, such as 407 for want of credentials.
+
+
 ## Server-sent events
 
 `fetch.events` decodes `text/event-stream` from pieces of any size. It does no
@@ -188,7 +211,8 @@ steps that never wait, for a thread with other work.
   `CAUSE_TRUST` without anchors, `CAUSE_UNTRUSTED` for a peer that does not
   verify, `CAUSE_HANDSHAKE` for any other failure of TLS, `CAUSE_PROTOCOL` for
   a malformed response, `CAUSE_TOO_LARGE` for one past a limit,
-  `CAUSE_REDIRECT` for one not followed, `CAUSE_VERSION` and `CAUSE_TIMEOUT`.
+  `CAUSE_REDIRECT` for one not followed, `CAUSE_PROXY` for a proxy that opens no
+  tunnel, `CAUSE_VERSION` and `CAUSE_TIMEOUT`.
 - **Memory.** A loop and its exchanges stay where they were made while in use,
   and the anchors stay unchanged while the loop is open. What a request points
   at, its headers included, lives until the exchange completes. A response

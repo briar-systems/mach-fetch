@@ -1,7 +1,7 @@
 # the bytes of one connection: a socket, with TLS on it or not
 #
 # a pipe connects, may put TLS on what it connected, and then reads and writes at
-# once. each of those is a step: one is submitted, `notify` is called when
+# once. where it leads through a proxy it may put TLS on that TLS again. each of those is a step: one is submitted, `notify` is called when
 # something has landed, and `take` hands over what it came to, once. whoever owns
 # the pipe sees no difference between a socket and TLS on it.
 #
@@ -14,6 +14,7 @@
 # `closed` that all are.
 
 use fetch.client.cause;
+use fetch.client.layer;
 use fetch.client.origination;
 #[testing]
 use tls_peer: fetch.client.peer;
@@ -36,7 +37,8 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.view;
-use tls_error: tls.error;
+use tls_error:     tls.error;
+use tls_transport: tls.transport;
 
 fun operation_ok(outcome: cancel.Operation) bool {
     ret sel outcome.ok;
@@ -88,7 +90,10 @@ rec Slot {
 # slots:   a slot for each step
 # scope:   cancels the socket's steps
 # stream:  the socket, while stream_live
-# tls:     its TLS session, while there is one
+# adapter: the socket as TLS travels over it
+# tls:     the TLS session that is read and written, while there is one
+# under:   the session that one is inside of, if it is
+# layer:   what is between the two
 # secured: TLS is on it, or being put on it
 # closing: `close` was asked for
 # alert:   how TLS failed, or tls_error.OK
@@ -101,7 +106,10 @@ pub rec Pipe {
     scope_live:  bool;
     stream:      tcp.Stream;
     stream_live: bool;
+    adapter:     tls_transport.TcpAdapter;
     tls:         origination.Handle;
+    under:       origination.Handle;
+    layer:       layer.Layer;
     secured:     bool;
     closing:     bool;
     alert:       tls_error.Error;
@@ -121,6 +129,8 @@ pub fun make(pipe: *Pipe, driver: *net_async.Driver, owner: ptr, notify: NotifyF
     pipe.stream      = tcp.Stream{handle: io_handle.invalid_socket()};
     pipe.stream_live = false;
     pipe.tls         = origination.no_handle();
+    pipe.under       = origination.no_handle();
+    pipe.layer       = layer.no_layer();
     pipe.secured     = false;
     pipe.closing     = false;
     pipe.alert       = tls_error.OK;
@@ -169,25 +179,43 @@ pub fun adopt(pipe: *Pipe, stream: tcp.Stream) bool {
     ret true;
 }
 
-# starts to serve TLS on an adopted socket, as the peer of this library's tests
+# starts to serve TLS on an adopted socket, as the peer of this library's tests, and
+# then on that TLS
 #[testing]
 pub fun serve(pipe: *Pipe, speaks: proposal.Offer) bool {
-    if (!tls_peer.serve(?pipe.tls, pipe.driver, ?pipe.stream, speaks)) { ret false; }
+    var lower: tls_transport.Transport;
+    if (!descend(pipe, ?lower)
+        || !tls_peer.serve(?pipe.tls, ?lower, speaks, (pipe)::ptr, tls_landed)) { ret false; }
     pipe.secured                      = true;
     pipe.slots[HANDSHAKE].outstanding = true;
     ret true;
 }
 
-# starts to put TLS on the connected socket
+# makes what the next TLS session travels over: the socket, or the session there is
+fun descend(pipe: *Pipe, output: *tls_transport.Transport) bool {
+    if (!pipe.secured) {
+        ret tls_transport.make_tcp(output, ?pipe.adapter, pipe.driver, ?pipe.stream,
+            lifecycle.ABORTIVE);
+    }
+    if (pipe.layer.made || !layer.make(?pipe.layer, pipe.driver.core.runtime, pipe.tls, output)) { ret false; }
+    pipe.under = pipe.tls;
+    pipe.tls   = origination.no_handle();
+    ret true;
+}
+
+# starts to put TLS on what is connected: on the socket, and when called again on the
+# TLS there, for a peer behind the first
 # ---
-# pipe:  the pipe, connected
+# pipe:  the pipe, connected, with nothing under way
 # name:  the name the peer's certificate has to be for
 # trust: the anchors it is verified against
 # offer: the protocols offered
 # ret:   cause.NONE, or why it cannot start
 pub fun secure(pipe: *Pipe, name: view.View, trust: *cert.TrustStore,
     offer: proposal.Offer) cause.Cause {
-    if (origination.begin(?pipe.tls, pipe.driver, ?pipe.stream, name, trust, offer,
+    var lower: tls_transport.Transport;
+    if (!descend(pipe, ?lower)) { ret cause.CAPACITY; }
+    if (origination.begin(?pipe.tls, ?lower, name, trust, offer,
         (pipe)::ptr, tls_landed) != origination.PENDING) {
         if (origination.live() == origination.capacity()) { ret cause.CAPACITY; }
         ret cause.HANDSHAKE;
@@ -272,7 +300,8 @@ fun landed_all(pipe: *Pipe) bool {
 # whether a closed pipe has given everything back, and may be made again
 pub fun closed(pipe: *Pipe) bool {
     ret pipe.closing && quiet(pipe) && !pipe.slots[CLOSE].outstanding
-        && !pipe.stream_live && !origination.active(pipe.tls) && !pipe.scope_live;
+        && !pipe.stream_live && !origination.active(pipe.tls)
+        && !origination.active(pipe.under) && !pipe.scope_live;
 }
 
 # the protocol the peer selected, on a secured pipe
@@ -290,6 +319,11 @@ fun advance_close(pipe: *Pipe) {
     if (origination.active(pipe.tls)) {
         if (!origination.release(pipe.tls)) { ret; }
         pipe.tls = origination.no_handle();
+    }
+    if (!layer.end(?pipe.layer)) { ret; }
+    if (origination.active(pipe.under)) {
+        if (!origination.release(pipe.under)) { ret; }
+        pipe.under = origination.no_handle();
     }
 
     # the scope that was cancelled cannot carry the close
@@ -315,6 +349,7 @@ fun land(pipe: *Pipe, step: Step, outcome: Outcome) {
 fun collect(pipe: *Pipe, step: Step) {
     if (!pipe.secured || !pipe.slots[step].outstanding
         || (step != HANDSHAKE && step != READ && step != WRITE)) { ret; }
+    layer.advance(?pipe.layer);
     var lane: origination.Lane = origination.WRITING;
     if (step == READ) { lane = origination.READING; }
     val status: origination.Status = origination.poll(pipe.tls, lane);
@@ -337,7 +372,9 @@ fun collect(pipe: *Pipe, step: Step) {
 
 # TLS took a completion of its own
 fun tls_landed(context: ptr) {
-    landed(context::*Pipe);
+    val pipe: *Pipe = context::*Pipe;
+    layer.advance(?pipe.layer);
+    landed(pipe);
 }
 
 # every completion of a step on the socket itself lands here, routed by whoever

@@ -2,7 +2,7 @@
 #
 # run.sh starts a hedge and calls this once for each way to reach it, with
 #
-#   live <base url> <anchors.pem> <any|1|2|3> <1|2|3>
+#   live <base url> <anchors.pem> <any|1|2|3> <1|2|3> [<proxy url>]
 #
 # the version to ask for, and the one that every response has to have come over.
 # asked for any and told 3, it first learns from a response that the server speaks
@@ -11,6 +11,7 @@
 # it ends with 0 when each check held, and names those that did not.
 
 use fetch.client;
+use fetch.client.proxy;
 use fetch.client.version;
 use fetch.clock;
 use http.core.field;
@@ -25,6 +26,7 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_len;
 use std.types.view;
 use tls.cert.bundle;
 
@@ -257,9 +259,17 @@ fun learned() bool {
     ret held;
 }
 
+# go through the proxy at `text`
+fun use_proxy(text: str) bool {
+    var proxies: proxy.Proxies = proxy.none();
+    if (!proxy.make(?proxies.http, view.view(text, str_len(text)))) { ret false; }
+    proxies.https = proxies.http;
+    ret client.set_proxies(?loop.client, ?proxies);
+}
+
 #[symbol("main")]
 fun main(argc: i64, argv: **u8) i64 {
-    if (argc != 5) { ret 2; }
+    if (argc != 5 && argc != 6) { ret 2; }
     base   = argv[1];
     asked  = version_of(argv[3]);
     spoken = version_of(argv[4]);
@@ -269,6 +279,7 @@ fun main(argc: i64, argv: **u8) i64 {
     page.make(?pages);
     if (bundle.load(?pages, argv[2], ?trust) != bundle.OK) { ret 3; }
     if (!client.open_loop(?loop, ?trust.bundle.store))     { ret 4; }
+    if (argc == 6 && !use_proxy(argv[5]))                  { ret 6; }
     var i: usize = 0;
     for (i < EXCHANGES) {
         val slot: *Slot = ?slots[i];

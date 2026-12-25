@@ -8,6 +8,10 @@
 # a `race` finds a way to the origin, among its addresses and over QUIC where http/3
 # is worth a try. the calls waiting for the connection see one either way.
 #
+# where a proxy is in front of the origin the race is to that. what follows depends on
+# the two of them: TLS with the proxy, a tunnel through it to an origin that is
+# secured, and TLS with the origin.
+#
 # what a call goes through is the lane's: `h1` carries one at a time, `h2` and `h3`
 # many.
 # a call is let go once it has ended and nothing can touch its buffers any more.
@@ -29,7 +33,10 @@ use fetch.client.origination;
 use fetch.client.origins;
 use fetch.client.pipe;
 use fetch.client.proposal;
+use fetch.client.proxy;
 use fetch.client.race;
+use fetch.client.tunnel;
+use fetch.client.url;
 use fetch.client.version;
 use fetch.clock;
 use pki.cert;
@@ -61,14 +68,18 @@ pub rec Addresses {
 }
 
 pub def State: u8;
-pub val RESOLVING:   State = 1;
-pub val CONNECTING:  State = 2;
-pub val HANDSHAKING: State = 3;
-pub val OPEN:        State = 4;
+pub val RESOLVING:  State = 1;
+pub val CONNECTING: State = 2;
+# TLS is being put on the way to the proxy
+pub val ENTERING: State = 3;
+# the proxy is asked for the way to the origin
+pub val TUNNELLING:  State = 4;
+pub val HANDSHAKING: State = 5;
+pub val OPEN:        State = 6;
 # it takes no calls, and lets go of the ones it has as they are safe to
-pub val CLOSING: State = 5;
+pub val CLOSING: State = 7;
 # nothing of it is under way, and it may be freed
-pub val CLOSED: State = 6;
+pub val CLOSED: State = 8;
 
 # what a connection is made of, which its client shares among them all. each
 # outlives every connection
@@ -91,13 +102,15 @@ pub rec Shared {
 # where a connection goes
 # ---
 # origin:   the origin, which names the peer whatever address it is reached at
-# secured:  TLS goes on it
+# via:      the proxy it goes through, if there is one
+# secured:  TLS goes on it, to the origin
 # routed:   `endpoint` is where the origin is, and its name is not looked up
 # endpoint: where it is
 # asked:    the version it is for, or version.ANY
 # quic:     the port to try http/3 at first, or zero to not
 pub rec Plan {
     origin:   origins.Key;
+    via:      proxy.Proxy;
     secured:  bool;
     routed:   bool;
     endpoint: ip.Endpoint;
@@ -112,6 +125,7 @@ pub rec Plan {
 # state:   how far it has come
 # race:    finds the way to its peer, and keeps the one that won
 # line:    its bytes, over TCP, once it is connected
+# tunnel:  the way through a proxy, while that is asked for
 # speaks:  the version it carries, once it is open
 # session: its http/2 session, when it carries that
 # quic:    its http/3 session, when it carries that
@@ -125,6 +139,7 @@ pub rec Connection {
     state:   State;
     race:    race.Race;
     line:    *pipe.Pipe;
+    tunnel:  *tunnel.Tunnel;
     speaks:  version.Version;
     session: *h2.Session;
     quic:    *h3.Session;
@@ -149,6 +164,7 @@ pub fun open(shared: *Shared, plan: *Plan, now: time.Instant) *Connection {
     connection.state   = RESOLVING;
     connection.speaks  = version.ANY;
     connection.line    = nil;
+    connection.tunnel  = nil;
     connection.session = nil;
     connection.quic    = nil;
     connection.calls   = call.empty();
@@ -164,8 +180,12 @@ pub fun free(connection: *Connection) {
 }
 
 pub fun opening(connection: *Connection) bool {
-    ret connection.state == RESOLVING || connection.state == CONNECTING
-        || connection.state == HANDSHAKING;
+    ret connection.state < OPEN;
+}
+
+# whether it goes to where `target` is, by the same proxy or by none
+pub fun leads_to(connection: *Connection, target: url.Target, via: *proxy.Proxy) bool {
+    ret origins.is(?connection.plan.origin, target) && proxy.same(?connection.plan.via, via);
 }
 
 # whether it is open, without a call and good for another
@@ -268,6 +288,7 @@ fun finish_close(connection: *Connection, now: time.Instant) {
     }
     if (!race.quiet(?connection.race, now)) { ret; }
     connection.quic = nil;
+    leave_tunnel(connection);
     for (connection.calls.first != nil) { let_go(connection, connection.calls.first); }
     if (!race.closed(?connection.race, now)) { ret; }
     connection.state = CLOSED;
@@ -344,26 +365,32 @@ fun note_alternative(connection: *Connection, value: *call.Call, now: time.Insta
         alternative.find(value.parsed.fields, origins.host_of(origin)), now);
 }
 
-# look the origin up, unless a route says where it is
+# what is connected to: the proxy, or the origin itself
+fun next_hop(plan: *Plan) *origins.Key {
+    if (plan.via.set) { ret ?plan.via.at; }
+    ret ?plan.origin;
+}
+
+# look up what is connected to, unless a route says where it is
 fun resolve(connection: *Connection, places: *endpoints.List) Status {
     val plan: *Plan = ?connection.plan;
     if (plan.routed) {
         @places = endpoints.one(plan.endpoint);
         ret OK;
     }
-    val addresses: Addresses = connection.shared.addresses;
-    val status:    Status    = addresses.resolve(addresses.ctx, origins.host_of(?plan.origin),
-        plan.origin.port, places);
+    val addresses: Addresses    = connection.shared.addresses;
+    val hop:       *origins.Key = next_hop(plan);
+    val status:    Status       = addresses.resolve(addresses.ctx, origins.host_of(hop), hop.port, places);
     if (status == OK && places.count == 0) { ret FAILED; }
     ret status;
 }
 
-# begin the race for the origin's places. where any version would do, the first of
+# begin the race for the places there are. where any version would do, the first of
 # them is tried over QUIC and then all over TCP
 fun set_off(connection: *Connection, places: *endpoints.List, now: time.Instant) {
     val shared: *Shared = connection.shared;
     val plan:   *Plan   = ?connection.plan;
-    if (!plan.routed) { origins.favour(?shared.known, ?plan.origin, places); }
+    if (!plan.routed) { origins.favour(?shared.known, next_hop(plan), places); }
     var i: usize = 0;
     for (plan.quic != 0 && i < places.count && (i == 0 || plan.asked == version.HTTP3)) {
         var place: ip.Endpoint = places.items[i];
@@ -387,9 +414,10 @@ fun reached(connection: *Connection, now: time.Instant) {
     val plan:   *Plan        = ?connection.plan;
     val won:    *race.Runner = connection.race.won;
     if (!plan.routed) {
-        var place: ip.Endpoint = won.endpoint;
-        place.port = plan.origin.port;
-        origins.remember(?shared.known, ?plan.origin, place);
+        val hop:   *origins.Key = next_hop(plan);
+        var place: ip.Endpoint  = won.endpoint;
+        place.port = hop.port;
+        origins.remember(?shared.known, hop, place);
     }
     if (won.quic != nil) {
         connection.quic = won.quic;
@@ -398,7 +426,40 @@ fun reached(connection: *Connection, now: time.Instant) {
     }
     connection.line = ?won.line;
     if (plan.quic != 0) { origins.break_quic(?shared.known, ?plan.origin, now); }
+    if (plan.via.set && plan.via.at.secure) {
+        secure(connection, ENTERING, ?plan.via.at, proposal.Offer{http11: true}, now);
+        ret;
+    }
+    entered(connection, now);
+}
 
+# put TLS on the line, with the peer named by `who` whatever its address is
+fun secure(connection: *Connection, state: State, who: *origins.Key, offer: proposal.Offer,
+    now: time.Instant) {
+    val why: cause.Cause = pipe.secure(connection.line, origins.host_of(who),
+        connection.shared.trust, offer);
+    if (why != cause.NONE) {
+        fail_opening(connection, insecure(connection, why), now);
+        ret;
+    }
+    connection.state = state;
+}
+
+# the origin is on the line, or a proxy that is ready to be asked for it
+fun entered(connection: *Connection, now: time.Instant) {
+    val plan: *Plan = ?connection.plan;
+    if (plan.via.set && plan.secured) {
+        connection.tunnel = tunnel.open(?connection.shared.heap, connection.line, ?plan.origin, ?plan.via);
+        if (connection.tunnel == nil) { fail_opening(connection, failed(cause.CAPACITY), now); }
+        or                            { connection.state = TUNNELLING; }
+        ret;
+    }
+    arrived(connection, now);
+}
+
+# the line leads to the origin
+fun arrived(connection: *Connection, now: time.Instant) {
+    val plan: *Plan = ?connection.plan;
     if (!plan.secured) {
         # nothing says which version a cleartext peer speaks, so it is http/1.1
         # unless whoever asks already knows (rfc 9113 section 3.3)
@@ -407,30 +468,34 @@ fun reached(connection: *Connection, now: time.Instant) {
         opened(connection, speaks, now);
         ret;
     }
-    # the certificate is verified for the name the url gives, whatever address
-    # a route sent us to
-    val why: cause.Cause = pipe.secure(connection.line, origins.host_of(?plan.origin),
-        shared.trust, proposal.Offer{h2: plan.asked != version.HTTP11,
-        http11: plan.asked != version.HTTP2});
-    if (why != cause.NONE) {
-        fail_opening(connection, why, connection.line.alert, now);
-        ret;
-    }
-    connection.state = HANDSHAKING;
+    secure(connection, HANDSHAKING, ?plan.origin, proposal.Offer{h2: plan.asked != version.HTTP11,
+        http11: plan.asked != version.HTTP2}, now);
+}
+
+fun leave_tunnel(connection: *Connection) {
+    if (connection.tunnel == nil) { ret; }
+    tunnel.free(connection.tunnel, ?connection.shared.heap);
+    connection.tunnel = nil;
+}
+
+# whether the version asked for can be had there at all. http/3 is always secured, and
+# no proxy passes it on. one that is given whole requests takes them over http/1.1
+fun speakable(plan: *Plan) bool {
+    if (plan.asked == version.HTTP3) { ret plan.secured && !plan.via.set; }
+    ret plan.asked != version.HTTP2 || plan.secured || !plan.via.set;
 }
 
 fun advance_opening(connection: *Connection, now: time.Instant) {
     if (connection.state == RESOLVING) {
-        # http/3 is always secured, and a peer that is not has no other version
-        if (connection.plan.asked == version.HTTP3 && !connection.plan.secured) {
-            fail_opening(connection, cause.VERSION, tls_error.OK, now);
+        if (!speakable(?connection.plan)) {
+            fail_opening(connection, failed(cause.VERSION), now);
             ret;
         }
         var places: endpoints.List;
         val status: Status = resolve(connection, ?places);
         if (status == PENDING) { ret; }
         if (status != OK) {
-            fail_opening(connection, cause.ADDRESS, tls_error.OK, now);
+            fail_opening(connection, failed(cause.ADDRESS), now);
             ret;
         }
         progress_all(connection, now);
@@ -442,24 +507,43 @@ fun advance_opening(connection: *Connection, now: time.Instant) {
         if (state == race.RUNNING) { ret; }
         progress_all(connection, now);
         if (state == race.LOST) {
-            fail_opening(connection, connection.race.lost, connection.race.alert, now);
+            fail_opening(connection, Failure{why: connection.race.lost, alert: connection.race.alert}, now);
             ret;
         }
         reached(connection, now);
     }
 
     var step: pipe.Outcome;
-    if (connection.state == HANDSHAKING && pipe.take(connection.line, pipe.HANDSHAKE, ?step)) {
+    if (connection.state == ENTERING && shaken(connection, ?step, now)) { entered(connection, now); }
+
+    if (connection.state == TUNNELLING) {
+        val state: tunnel.State = tunnel.advance(connection.tunnel, connection.line);
+        if (state == tunnel.RUNNING) { ret; }
         progress_all(connection, now);
-        if (step.lost != cause.NONE) {
-            fail_opening(connection, step.lost, connection.line.alert, now);
+        if (state == tunnel.LOST) {
+            fail_opening(connection, Failure{why: connection.tunnel.lost,
+                refusal: connection.tunnel.status}, now);
             ret;
         }
+        leave_tunnel(connection);
+        arrived(connection, now);
+    }
+
+    if (connection.state == HANDSHAKING && shaken(connection, ?step, now)) {
         val selected: origination.Selected = pipe.selected(connection.line);
         if (selected == origination.SELECTED_H2)    { opened(connection, version.HTTP2, now); }
-        or (connection.plan.asked == version.HTTP2) { fail_opening(connection, cause.VERSION, connection.line.alert, now); }
+        or (connection.plan.asked == version.HTTP2) { fail_opening(connection, insecure(connection, cause.VERSION), now); }
         or                                          { opened(connection, version.HTTP11, now); }
     }
+}
+
+# whether a handshake is through. one that failed ends the connection
+fun shaken(connection: *Connection, step: *pipe.Outcome, now: time.Instant) bool {
+    if (!pipe.take(connection.line, pipe.HANDSHAKE, step)) { ret false; }
+    progress_all(connection, now);
+    if (step.lost == cause.NONE) { ret true; }
+    fail_opening(connection, insecure(connection, step.lost), now);
+    ret false;
 }
 
 # the calls waiting on the connection see it move
@@ -471,13 +555,31 @@ fun progress_all(connection: *Connection, now: time.Instant) {
     }
 }
 
+# why a connection did not open
+# ---
+# alert:   how TLS failed, when that is why
+# refusal: the status a proxy refused with, when that is why
+rec Failure {
+    why:     cause.Cause;
+    alert:   tls_error.Error;
+    refusal: u16;
+}
+
+fun failed(why: cause.Cause) Failure {
+    ret Failure{why: why, alert: tls_error.OK};
+}
+
+fun insecure(connection: *Connection, why: cause.Cause) Failure {
+    ret Failure{why: why, alert: connection.line.alert};
+}
+
 # the calls waited for this connection, and share its end
-fun fail_opening(connection: *Connection, why: cause.Cause, alert: tls_error.Error,
-    now: time.Instant) {
+fun fail_opening(connection: *Connection, failure: Failure, now: time.Instant) {
     var value: *call.Call = connection.calls.first;
     for (value != nil) {
-        value.alert = alert;
-        call.fail(value, why);
+        value.alert   = failure.alert;
+        value.refusal = failure.refusal;
+        call.fail(value, failure.why);
         value = value.next;
     }
     close(connection, now);
@@ -494,7 +596,7 @@ fun opened(connection: *Connection, speaks: version.Version, now: time.Instant) 
         connection.session = h2.open(?connection.shared.heap, connection.line,
             ?connection.calls, now);
         if (connection.session == nil) {
-            fail_opening(connection, cause.CAPACITY, tls_error.OK, now);
+            fail_opening(connection, failed(cause.CAPACITY), now);
             ret;
         }
     }

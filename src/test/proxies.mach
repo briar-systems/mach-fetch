@@ -1,0 +1,308 @@
+# requests that go through a proxy
+
+#[testing]
+use fetch.client;
+#[testing]
+use fetch.client.cause;
+#[testing]
+use fetch.client.endpoints;
+#[testing]
+use tls_peer: fetch.client.peer;
+#[testing]
+use fetch.client.pipe;
+#[testing]
+use fetch.client.proposal;
+#[testing]
+use fetch.client.proxy;
+#[testing]
+use fetch.client.retry;
+#[testing]
+use fetch.client.version;
+#[testing]
+use fetch.clock;
+#[testing]
+use fetch.test.script;
+#[testing]
+use http.core.field;
+#[testing]
+use http.core.method;
+#[testing]
+use io_error:  std.io.error;
+#[testing]
+use net_async: std.net.async;
+#[testing]
+use std.net.ip;
+#[testing]
+use socket_api: std.net.socket;
+#[testing]
+use std.net.tcp;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
+#[testing]
+use std.types.result.res;
+#[testing]
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+#[testing]
+use std.types.view;
+
+#[testing]
+val HI: str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+
+# has every request of the asker go through `text`, with `port` for its `@`, but those
+# for the hosts in `exempt`. where it is `known` it says who it is
+#[testing]
+fun through(asker: *script.Asker, text: str, port: u16, exempt: str, known: bool) bool {
+    var proxies: proxy.Proxies  = proxy.none();
+    val named:   client.Request = script.ask(asker, method.GET, text, port);
+    if (!proxy.make(?proxies.http, named.url))                                         { ret false; }
+    if (known && !proxy.basic(?proxies.http, view.view("me", 2), view.view("key", 3))) { ret false; }
+    proxies.https = proxies.http;
+    ret proxy.except(?proxies, view.view(exempt, str_len(exempt)))
+        && client.set_trust(client.client(?asker.loop), tls_peer.trust())
+        && client.set_proxies(client.client(?asker.loop), ?proxies);
+}
+
+test proxies__an_http_request_is_given_whole {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, HI);
+    script.then(?server, HI);
+    if (!script.start(?server) || !through(?asker, "http://127.0.0.1:@", server.port, "", true)) { ret 2; }
+
+    var i: usize = 0;
+    for (i < 2) {
+        client.finish(?asker.exchange);
+        val value: client.Request = script.ask(?asker, method.GET, "http://a.test/x?y", 0);
+        if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+            || !script.answered(?asker, 200, "hi", "http://a.test/x?y", 0)) { ret 3; }
+        i = i + 1;
+    }
+    script.end(?server);
+    if (!script.heard(?server, 1, "GET http://a.test/x?y HTTP/1.1\r\n")
+        || !script.heard(?server, 1, "host: a.test\r\n")
+        || !script.heard(?server, 1, "proxy-authorization: Basic bWU6a2V5\r\n")) { ret 4; }
+    if (server.accepted != 1)  { ret 5; }
+    if (!script.close(?asker)) { ret 6; }
+}
+
+test proxies__an_exempt_host_is_reached_without {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, HI);
+    if (!script.start(?server) || !through(?asker, "http://127.0.0.2:@", server.port, "127.0.0.1", true)) { ret 2; }
+    val value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:@/x", server.port);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK) { ret 3; }
+    script.end(?server);
+    if (!script.heard(?server, 0, "GET /x HTTP/1.1\r\n") || script.heard(?server, 0, "proxy-")) { ret 4; }
+    if (!script.close(?asker))                                                                  { ret 5; }
+}
+
+test proxies__one_that_wants_credentials {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 407 Proxy Authentication Required\r\nproxy-authenticate: Basic\r\nconnection: close\r\ncontent-length: 2\r\n\r\nno");
+    script.then(?server, "HTTP/1.1 407 Proxy Authentication Required\r\nconnection: close\r\ncontent-length: 2\r\n\r\nno");
+    if (!script.start(?server) || !through(?asker, "http://127.0.0.1:@", server.port, "", false)) { ret 2; }
+
+    # it says so in answer to a whole request, and refuses the way to an origin
+    if (client.fetch(?asker.loop, ?asker.exchange, script.ask(?asker, method.GET, "http://a.test/", 0)) != client.OK
+        || client.response(?asker.exchange).status::u16 != 407) { ret 3; }
+    client.finish(?asker.exchange);
+    var value: client.Request = script.ask(?asker, method.GET, "https://a.test/", 0);
+    value.retries = retry.up_to(3);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_PROXY
+        || client.proxy_status(?asker.exchange)::u16 != 407) { ret 4; }
+    script.end(?server);
+    if (!script.heard(?server, 1, "CONNECT a.test:443 HTTP/1.1\r\n")
+        || !script.heard(?server, 1, "host: a.test:443\r\n") || script.heard(?server, 1, "proxy-")) { ret 5; }
+    if (!script.close(?asker)) { ret 6; }
+}
+
+test proxies__one_that_cannot_reach_the_origin_is_asked_again {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\nunreachable");
+    script.then(?server, "");
+    script.then(?server, "SSH-2.0-none\r\n");
+    if (!script.start(?server) || !through(?asker, "http://127.0.0.1:@", server.port, "", false)) { ret 2; }
+
+    # a refusal that may pass, a proxy that hangs up, and one that is none
+    var value: client.Request = script.ask(?asker, method.POST, "https://a.test/", 0);
+    value.retries         = retry.up_to(5);
+    value.retries.wait_ns = 1000000;
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_PROTOCOL
+        || client.proxy_status(?asker.exchange)::u16 != 0) { ret 3; }
+    script.end(?server);
+    if (server.served != 3)    { ret 4; }
+    if (!script.close(?asker)) { ret 5; }
+}
+
+test proxies__versions_that_none_passes_on {
+    var asker: script.Asker;
+    if (!script.open(?asker) || !through(?asker, "http://127.0.0.1:@", 9, "", false)) { ret 1; }
+    var value: client.Request = script.ask(?asker, method.GET, "https://a.test/", 0);
+    value.version = version.HTTP3;
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_VERSION) { ret 2; }
+    client.finish(?asker.exchange);
+    value         = script.ask(?asker, method.GET, "http://a.test/", 0);
+    value.version = version.HTTP2;
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_VERSION) { ret 3; }
+    if (!script.close(?asker)) { ret 4; }
+}
+
+test proxies__credentials_are_the_clients_to_send {
+    var asker: script.Asker;
+    if (!script.open(?asker)) { ret 1; }
+    var name:  field.Field    = field.Field{name: view.view("Proxy-Authorization", 19), value: view.view("x", 1)};
+    var value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:9/", 0);
+    value.headers      = ?name;
+    value.header_count = 1;
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_REQUEST) { ret 2; }
+    if (!script.close(?asker)) { ret 3; }
+}
+
+# a proxy and the origin behind it, which are one: once it is asked for a way it is the
+# origin on the same connection. it runs on the asker's own loop
+#[testing]
+rec Relay {
+    listener: tcp.Listener;
+    port:     u16;
+    line:     pipe.Pipe;
+    heard:    [2048]u8;
+    length:   usize;
+}
+
+#[testing]
+fun nothing(owner: ptr) {}
+
+#[testing]
+fun nearby(context: ptr, host: view.View, port: u16, output: *endpoints.List) client.Status {
+    @output = endpoints.one(ip.endpoint(127, 0, 0, 1, port));
+    ret client.OK;
+}
+
+# waits for a step of the relay, while the client has its turns
+#[testing]
+fun waits(relay: *Relay, asker: *script.Asker, step: pipe.Step, output: *pipe.Outcome) bool {
+    var rounds: usize = 0;
+    for (rounds < 500) {
+        if (pipe.take(?relay.line, step, output)) { ret output.lost == cause.NONE; }
+        client.turn(?asker.loop, 10);
+        client.poll(?asker.exchange, clock.instant());
+        rounds = rounds + 1;
+    }
+    ret false;
+}
+
+#[testing]
+fun hears(relay: *Relay, asker: *script.Asker, text: str) bool {
+    var step: pipe.Outcome;
+    relay.length = 0;
+    for (relay.length < 4 || !view.view_eq_str(view.view(?relay.heard[relay.length - 4], 4), "\r\n\r\n")) {
+        if (!pipe.read(?relay.line, ?relay.heard[relay.length], 2048 - relay.length)
+            || !waits(relay, asker, pipe.READ, ?step) || step.bytes == 0) { ret false; }
+        relay.length = relay.length + step.bytes;
+    }
+    ret view.view_starts_with_str(view.view(?relay.heard[0], relay.length), text);
+}
+
+#[testing]
+fun says(relay: *Relay, asker: *script.Asker, text: str) bool {
+    var step: pipe.Outcome;
+    ret pipe.write(?relay.line, text, str_len(text)) && waits(relay, asker, pipe.WRITE, ?step)
+        && step.bytes == str_len(text);
+}
+
+#[testing]
+fun secures(relay: *Relay, asker: *script.Asker, speaks: proposal.Offer) bool {
+    var step: pipe.Outcome;
+    ret pipe.serve(?relay.line, speaks) && waits(relay, asker, pipe.HANDSHAKE, ?step);
+}
+
+# one request to an https origin through a proxy
+# ---
+# over:    the proxy's url, with `@` for its port
+# secured: whether the proxy is spoken to over TLS
+# speaks:  the protocols that the proxy and the origin say they take
+#[testing]
+fun tunnelled(over: str, secured: bool, speaks: proposal.Offer) i32 {
+    var relay: Relay;
+    var asker: script.Asker;
+    if (!script.open(?asker)) { ret 1; }
+    client.client(?asker.loop).shared.addresses = client.Addresses{ctx: nil, resolve: nearby};
+    val listening: res[tcp.Listener, io_error.Error] = tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
+    if (sel listening.err) { ret 2; }
+    relay.listener = listening.ok;
+    val bound: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?relay.listener);
+    if (sel bound.err)                                    { ret 3; }
+    if (!through(?asker, over, bound.ok.port, "", false)) { ret 4; }
+
+    val value: client.Request = script.ask(?asker, method.GET, "https://peer.test/x", 0);
+    if (client.begin(?asker.exchange, client.client(?asker.loop), value, clock.instant()) != client.PENDING) { ret 5; }
+    val accepted: res[tcp.Stream, io_error.Error] = tcp.accept_with_flags(?relay.listener,
+        socket_api.async_flags());
+    if (sel accepted.err) { ret 6; }
+    var detached: net_async.Detached;
+    detached.stream = accepted.ok;
+    val adopted: res[tcp.Stream, io_error.Error] = net_async.adopt(?asker.loop.driver, ?detached);
+    if (sel adopted.err) { ret 7; }
+    pipe.make(?relay.line, ?asker.loop.driver, (?relay)::ptr, nothing);
+    if (!pipe.adopt(?relay.line, adopted.ok)) { ret 8; }
+
+    # the proxy, which may be secured itself
+    if (secured && !secures(?relay, ?asker, speaks))                           { ret 9; }
+    if (!hears(?relay, ?asker, "CONNECT peer.test:443 HTTP/1.1\r\n"))          { ret 10; }
+    if (!says(?relay, ?asker, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")) { ret 11; }
+
+    # and the origin, which sees nothing of it
+    if (!secures(?relay, ?asker, speaks))              { ret 12; }
+    if (!hears(?relay, ?asker, "GET /x HTTP/1.1\r\n")) { ret 13; }
+    if (!says(?relay, ?asker, HI))                     { ret 14; }
+    var rounds: usize = 0;
+    for (client.poll(?asker.exchange, clock.instant()) == client.PENDING && rounds < 500) {
+        client.turn(?asker.loop, 10);
+        rounds = rounds + 1;
+    }
+    if (!script.answered(?asker, 200, "hi", "https://peer.test/x", 0)) { ret 15; }
+
+    pipe.close(?relay.line);
+    rounds = 0;
+    for (!pipe.closed(?relay.line) && rounds < 500) {
+        client.turn(?asker.loop, 10);
+        rounds = rounds + 1;
+    }
+    tcp.listener_close(?relay.listener);
+    if (rounds == 500)         { ret 16; }
+    if (!script.close(?asker)) { ret 17; }
+    ret 0;
+}
+
+test proxies__an_https_origin_through_a_tunnel {
+    ret tunnelled("http://127.0.0.1:@", false, proposal.Offer{http11: true});
+}
+
+test proxies__an_https_origin_through_a_proxy_over_tls {
+    ret tunnelled("https://peer.test:@", true, proposal.Offer{http11: true});
+}
+
+# many servers leave the protocol unsaid, which is HTTP/1.1
+test proxies__peers_that_say_nothing_of_protocols {
+    ret tunnelled("https://peer.test:@", true, proposal.Offer{});
+}

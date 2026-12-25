@@ -6,8 +6,8 @@ cd "$(dirname "$0")"
 binary="${HEDGE_BINARY:?the hedge to run against}"
 port="${PORT:-19443}"
 work="$(mktemp -d)"
-server=""
-trap '[ -z "$server" ] || kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
+running=()
+trap '[ ${#running[@]} -eq 0 ] || kill "${running[@]}" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 mach dep pull . >/dev/null
 mach build . -p "${PROFILE:-debug}"
@@ -78,19 +78,31 @@ service = "files"
 EOF
 
 "$binary" "$work/hedge.toml" >"$work/hedge.log" 2>&1 &
-server=$!
+running+=($!)
 for _ in $(seq 50); do
     grep -q 'hedge: ready' "$work/hedge.log" && break
     sleep 0.1
 done
 grep -q 'hedge: ready' "$work/hedge.log" || { cat "$work/hedge.log"; exit 1; }
 
+# a proxy in the clear and one over TLS
+python3 proxy.py "$((port + 2))" &
+running+=($!)
+python3 proxy.py "$((port + 3))" "$work/leaf.pem" "$work/leaf.key" &
+running+=($!)
+for proxy in 2 3; do
+    for _ in $(seq 50); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$((port + proxy))") 2>/dev/null && break
+        sleep 0.1
+    done
+done
+
 # every leg is a client of its own, and they run at once
 legs=()
 leg() {
     local log="$work/leg-${#legs[@]}.log"
-    echo "== $1, asking for $2, over HTTP/$3" >"$log"
-    timeout 120 "out/linux-x86_64/${PROFILE:-debug}/bin/live" "$1" "$work/root.pem" "$2" "$3" >>"$log" &
+    echo "== $1, asking for $2, over HTTP/$3${4:+, through ${4#*@}}" >"$log"
+    timeout 120 "out/linux-x86_64/${PROFILE:-debug}/bin/live" "$1" "$work/root.pem" "$2" "$3" "${@:4}" >>"$log" &
     legs+=($!)
 }
 leg "https://localhost:$port" any 2
@@ -100,6 +112,11 @@ leg "https://localhost:$port" 3 3
 leg "https://localhost:$port" any 3
 leg "http://localhost:$((port + 1))" any 1
 leg "http://localhost:$((port + 1))" 2 2
+for proxy in "http://live:run@localhost:$((port + 2))" "https://live:run@localhost:$((port + 3))"; do
+    leg "https://localhost:$port" any 2 "$proxy"
+    leg "https://localhost:$port" 1 1 "$proxy"
+    leg "http://localhost:$((port + 1))" any 1 "$proxy"
+done
 
 failed=0
 for i in "${!legs[@]}"; do
