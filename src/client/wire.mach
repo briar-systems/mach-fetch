@@ -177,7 +177,10 @@ fun supplies(headers: *field.Field, count: usize, name: str, length: usize) bool
 
 val MAX_LINE_BYTES: usize = 8192;
 val MAX_TRAILERS:   usize = 16;
-val MAX_FIELDS:     usize = 64;
+# the lines of a head as they arrive: a status line and as many bytes of fields as
+# are accepted
+val STORAGE_BYTES: usize = MAX_LINE_BYTES + MAX_HEAD_BYTES;
+val MAX_FIELDS:    usize = 64;
 
 # the body limit of a response that has none
 pub val NO_LIMIT: u64 = 0xffffffffffffffff;
@@ -200,14 +203,12 @@ pub rec Parsed {
 # a response being read as its bytes arrive
 # ---
 # parser:   mach-http's response parser
-# line:     the parser's line buffer
-# storage:  the parser's field storage
+# storage:  the lines the parser keeps, which the head's views point into
 # trailers: the parser's trailer fields
 # held:     bytes of decoded body at the front of the buffer
 pub rec Reader {
     parser:   parser.Parser;
-    line:     [MAX_LINE_BYTES]u8;
-    storage:  [MAX_HEAD_BYTES]u8;
+    storage:  [STORAGE_BYTES]u8;
     trailers: [MAX_TRAILERS]field.Field;
     held:     usize;
 }
@@ -232,8 +233,7 @@ pub fun begin(r: *Reader, request: method.Kind, items: *field.Field, capacity: u
     if (max_body == 0) { configured.max_body_bytes = 1; }
     r.held = 0;
 
-    ret parser.init_response(?r.parser, request, ?r.line[0], MAX_LINE_BYTES,
-        ?r.storage[0], MAX_HEAD_BYTES, items, capacity, ?r.trailers[0], MAX_TRAILERS,
+    ret parser.init_response(?r.parser, request, ?r.storage[0], STORAGE_BYTES, items, capacity, ?r.trailers[0], MAX_TRAILERS,
         configured);
 }
 
