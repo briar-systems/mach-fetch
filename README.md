@@ -118,7 +118,9 @@ steps that never wait, for a thread with other work.
   never sent unverified.
 - **Requests.** The client writes `host`, `content-length` and, unless the
   request carries one, `user-agent`. A request that supplies a field framing
-  depends on is refused.
+  depends on, a body on a `GET` or `HEAD`, or more than the request buffer
+  holds is refused with `CAUSE_REQUEST`. `secret_header` puts a secret-typed
+  credential into a header, and is the one place a secret is declassified.
 - **Responses.** Framing is mach-http's: `content-length`, chunked, decoded
   in place, or the peer closing. Interim `1xx` responses are passed over. A
   size limit and a timeout fail with their own causes. A whole response and a
@@ -129,6 +131,23 @@ steps that never wait, for a thread with other work.
   A kept connection the peer closed is found out by the exchange that reuses
   it, which reconnects once when its request is safe to send twice and nothing
   of a response has arrived.
+
+- **Routes.** `route` sends one host's requests to a fixed endpoint. They are
+  still verified for the URL's host, or go in cleartext to a front end that
+  terminates TLS for it.
+- **Failures.** `cause` tells what went wrong: `CAUSE_ADDRESS`, `CAUSE_CONNECT`,
+  `CAUSE_TRUST` without anchors, `CAUSE_UNTRUSTED` for a peer that does not
+  verify, `CAUSE_HANDSHAKE` for any other failure of TLS, `CAUSE_PROTOCOL` for
+  a malformed response, `CAUSE_TOO_LARGE` for one past a limit and
+  `CAUSE_TIMEOUT`.
+- **Memory.** A loop and its exchanges stay where they were made while in use,
+  and the anchors stay unchanged while the loop is open. What a request points
+  at, its headers included, lives until the exchange completes. A response
+  points into the exchange's buffers and is valid until `finish`.
+- **Closing.** A connection that was cancelled may write into the exchange's
+  buffers until its operations land, so `destroy_exchange` refuses until `idle`
+  says they have. Finish every exchange, then call `close_loop` until it stops
+  answering `PENDING`.
 
 HTTP/2 and HTTP/3 are not spoken yet.
 
