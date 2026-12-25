@@ -1,6 +1,6 @@
 [project]
 id = "fetch"
-version = "0.5.0"
+version = "0.6.0"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -78,13 +78,13 @@ pin = "6117a5b39808402d57b71076533798c2bae0281d"
 
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
-version = "^0.21.1"
-pin = "f45b223dbd974bfc97b2e04d01efcc622b09f7cc"
+version = "^0.21.2"
+pin = "92a01581f1ba20a4ddb8cbdad2eecc964bc5293b"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.32.4"
-pin = "d76607e4d341ffd1eee974e4ae03706c5b089190"
+version = "^0.33.0"
+pin = "6ac49fd45cacb4aa3dc9d767beb7c4d9d389ee14"
 
 [dep.encoding]
 git = "https://github.com/briar-systems/mach-encoding"
