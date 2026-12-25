@@ -20,9 +20,9 @@ use fetch.client.origins;
 #[testing]
 use tls_peer: fetch.client.peer;
 #[testing]
-use fetch.client.version;
+use fetch.client.url;
 #[testing]
-use fetch.client.wire;
+use fetch.client.version;
 #[testing]
 use fetch.clock;
 #[testing]
@@ -445,8 +445,8 @@ test tls__an_origin_without_the_one_version_asked_for {
 test quic__silence_gives_way_to_tcp {
     if (!open_secure()) { ret 1; }
     var origin: origins.Key;
-    var target: wire.Target;
-    wire.split_url(view.view("https://peer.test/", 18), ?target);
+    var target: url.Target;
+    url.split(view.view("https://peer.test/", 18), ?target);
     origins.key(?origin, target);
     val known: *origins.Table = ?bench.client.shared.known;
     val began: time.Instant   = clock.instant();

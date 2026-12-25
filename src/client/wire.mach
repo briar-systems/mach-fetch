@@ -2,7 +2,7 @@
 #
 # a request goes out through http.h1.serializer and a response comes back
 # through http.h1.parser, so every byte of framing is mach-http's. this module
-# adds what is the client's own: splitting a url, the fields it writes itself
+# adds what is the client's own: the fields it writes itself
 # (host, user-agent, content-length), refusing a caller field that would
 # reframe the request, and reading a response into the buffer it arrived in.
 #
@@ -13,8 +13,9 @@
 # nothing more, and `drop_body` gives the whole of it back. the header fields
 # live in the parser's own storage, untouched by any of this.
 
+use fetch.client.url;
 use http.core.field;
-use http.core.message;
+use h1_message: http.core.message;
 use http.core.method;
 use http.core.status;
 use http.core.target;
@@ -29,10 +30,7 @@ use std.types.string.str;
 use std.types.string.str_len;
 use std.types.view;
 
-pub val MAX_HOST_BYTES:     usize = 253;
-pub val MAX_HEAD_BYTES:     usize = 16384;
-pub val DEFAULT_HTTP_PORT:  u16   = 80;
-pub val DEFAULT_HTTPS_PORT: u16   = 443;
+pub val MAX_HEAD_BYTES: usize = 16384;
 
 pub def Parse: u8;
 pub val PARSE_OK:         Parse = 1;
@@ -40,99 +38,31 @@ pub val PARSE_INCOMPLETE: Parse = 2;
 pub val PARSE_INVALID:    Parse = 3;
 pub val PARSE_LIMIT:      Parse = 4;
 
-# an absolute url reduced to what a connection needs
-pub rec Target {
-    host:   view.View;
-    path:   view.View;
-    port:   u16;
-    secure: bool;
-}
-
-fun empty_view() view.View {
-    var value: view.View;
-    value.data = nil;
-    value.len  = 0;
-    ret value;
-}
-
-fun prefix_is(url: view.View, at: usize, value: str, length: usize) bool {
-    if (at + length > url.len) { ret false; }
-    var i: usize = 0;
-    for (i < length) {
-        if (url.data[at + i] != value[i]) { ret false; }
-        i = i + 1;
-    }
-    ret true;
+# one request, as every version of http is told it
+# ---
+# method:       its method
+# target:       where it goes
+# headers:      the caller's fields
+# header_count: how many
+# body:         the content, empty for none
+# user_agent:   the client's own, sent unless the caller has one
+# estranged:    it goes to another origin than the caller wrote it for, so the fields
+#               that let someone in are left out
+# emptied:      the content the caller had for it is not sent, so the fields that
+#               describe it are left out
+pub rec Message {
+    method:       method.Kind;
+    target:       url.Target;
+    headers:      *field.Field;
+    header_count: usize;
+    body:         view.View;
+    user_agent:   view.View;
+    estranged:    bool;
+    emptied:      bool;
 }
 
 fun digit(c: u8) bool {
     ret c >= '0' && c <= '9';
-}
-
-# splits an absolute http or https url into host, port, and origin-form path.
-# userinfo is refused rather than ignored, because an authority the caller did
-# not expect must never be reached with credentials the caller did not intend.
-pub fun split_url(url: view.View, output: *Target) bool {
-    if (output == nil) { ret false; }
-    output.host   = empty_view();
-    output.path   = empty_view();
-    output.port   = 0;
-    output.secure = false;
-    if (url.data == nil || url.len == 0) { ret false; }
-    var at: usize = 0;
-    if (prefix_is(url, 0, "https://", 8)) {
-        output.secure = true;
-        output.port   = DEFAULT_HTTPS_PORT;
-        at            = 8;
-    }
-    or (prefix_is(url, 0, "http://", 7)) {
-        output.secure = false;
-        output.port   = DEFAULT_HTTP_PORT;
-        at            = 7;
-    }
-    or { ret false; }
-    val authority_at: usize = at;
-    for (at < url.len && url.data[at] != '/' && url.data[at] != '?'
-        && url.data[at] != '#') {
-        if (url.data[at] == '@') { ret false; }
-        at = at + 1;
-    }
-    var host_end: usize = at;
-    var i:        usize = authority_at;
-    var colon:    usize = at;
-    for (i < at) {
-        if (url.data[i] == ':') { colon = i; }
-        i = i + 1;
-    }
-    if (colon != at) {
-        host_end = colon;
-        var port: usize = 0;
-        var j:    usize = colon + 1;
-        if (j >= at) { ret false; }
-        for (j < at) {
-            if (!digit(url.data[j])) { ret false; }
-            port = port * 10 + (url.data[j] - '0')::usize;
-            if (port > 65535) { ret false; }
-            j = j + 1;
-        }
-        if (port == 0) { ret false; }
-        output.port = port::u16;
-    }
-    if (host_end <= authority_at || host_end - authority_at > MAX_HOST_BYTES) {
-        ret false;
-    }
-    output.host = view.view(?url.data[authority_at], host_end - authority_at);
-    if (at >= url.len || url.data[at] == '#') {
-        output.path = view.view("/", 1);
-        ret true;
-    }
-    var path_end: usize = at;
-    for (path_end < url.len && url.data[path_end] != '#') {
-        path_end = path_end + 1;
-    }
-    if (url.data[at] != '/') { ret false; }
-    output.path = view.view(?url.data[at], path_end - at);
-    ret true;
 }
 
 # a method whose request carries content, so its length is always stated
@@ -164,6 +94,23 @@ pub fun valid_headers(headers: *field.Field, count: usize) bool {
         i = i + 1;
     }
     ret true;
+}
+
+# whether a field is only for the origin the caller wrote it for
+fun private(item: *field.Field) bool {
+    ret item.sensitive || named(item, field.AUTHORIZATION, 13) || named(item, field.COOKIE, 6)
+        || named(item, field.PROXY_AUTHORIZATION, 19);
+}
+
+# whether a field is about the content (rfc 9110 section 8)
+fun describes_content(item: *field.Field) bool {
+    val prefix: str = "content-";
+    ret item.name.len > 8 && field.name_equal(view.view(item.name.data, 8), view.view(prefix, 8));
+}
+
+# whether a field of the caller's is left out of the request
+fun withheld(message: *Message, item: *field.Field) bool {
+    ret (message.estranged && private(item)) || (message.emptied && describes_content(item));
 }
 
 fun supplies(headers: *field.Field, count: usize, name: str, length: usize) bool {
@@ -371,7 +318,7 @@ fun refused(e: parser.Error) Parse {
 pub rec Section {
     items:    [MAX_FIELDS]field.Field;
     fields:   field.Fields;
-    host:     [MAX_HOST_BYTES + 6]u8;
+    host:     [url.MAX_HOST_BYTES + 6]u8;
     host_len: usize;
     length:   [24]u8;
 }
@@ -379,47 +326,44 @@ pub rec Section {
 # gather a request's fields. the client writes host, content-length and, unless
 # the caller gave one, user-agent
 # ---
-# output:       the fields
-# kind:         the method
-# target_url:   where the request goes
-# headers:      the caller's fields
-# header_count: how many
-# body:         the content, empty for none
-# user_agent:   the client's user-agent
-# ret:          false for a request that is refused
-pub fun compose(output: *Section, kind: method.Kind, target_url: Target,
-    headers: *field.Field, header_count: usize, body: view.View,
-    user_agent: view.View) bool {
-    if (target_url.host.len == 0 || target_url.path.len == 0)         { ret false; }
-    if (!valid_headers(headers, header_count))                        { ret false; }
-    if (body.len != 0 && body.data == nil)                            { ret false; }
-    if (body.len != 0 && (kind == method.GET || kind == method.HEAD)) { ret false; }
-    if (header_count + 3 > MAX_FIELDS)                                { ret false; }
+# output:  the fields
+# message: the request
+# ret:     false for a request that is refused
+pub fun compose(output: *Section, message: *Message) bool {
+    val goes: url.Target  = message.target;
+    val kind: method.Kind = message.method;
+    if (goes.host.len == 0 || goes.path.len == 0)                             { ret false; }
+    if (!valid_headers(message.headers, message.header_count))                { ret false; }
+    if (message.body.len != 0 && message.body.data == nil)                    { ret false; }
+    if (message.body.len != 0 && (kind == method.GET || kind == method.HEAD)) { ret false; }
+    if (message.header_count + 3 > MAX_FIELDS)                                { ret false; }
 
     # host, with the port when it is not the scheme's own
-    output.host_len = target_url.host.len;
-    memory.raw_copy((?output.host[0])::ptr, target_url.host.data::ptr, output.host_len);
-    if ((target_url.secure && target_url.port != DEFAULT_HTTPS_PORT)
-        || (!target_url.secure && target_url.port != DEFAULT_HTTP_PORT)) {
+    output.host_len = goes.host.len;
+    memory.raw_copy((?output.host[0])::ptr, goes.host.data::ptr, output.host_len);
+    if ((goes.secure && goes.port != url.DEFAULT_HTTPS_PORT)
+        || (!goes.secure && goes.port != url.DEFAULT_HTTP_PORT)) {
         output.host[output.host_len] = ':';
         output.host_len              = output.host_len + 1
-            + decimal(?output.host[output.host_len + 1], target_url.port::usize);
+            + decimal(?output.host[output.host_len + 1], goes.port::usize);
     }
 
     output.fields = field.init(?output.items[0], MAX_FIELDS,
         field.limits(MAX_FIELDS, MAX_HEAD_BYTES, MAX_LINE_BYTES, MAX_LINE_BYTES));
     var ok: bool = add(?output.fields, field.HOST, view.view(?output.host[0], output.host_len));
-    if (user_agent.len != 0 && !supplies(headers, header_count, field.USER_AGENT, 10)) {
-        ok = ok && add(?output.fields, field.USER_AGENT, user_agent);
+    if (message.user_agent.len != 0
+        && !supplies(message.headers, message.header_count, field.USER_AGENT, 10)) {
+        ok = ok && add(?output.fields, field.USER_AGENT, message.user_agent);
     }
     var i: usize = 0;
-    for (i < header_count) {
-        ok = ok && field.append(?output.fields, headers[i]) == field.ADD_OK;
+    for (i < message.header_count) {
+        val item: *field.Field = ?message.headers[i];
+        ok = ok && (withheld(message, item) || field.append(?output.fields, @item) == field.ADD_OK);
         i  = i + 1;
     }
-    if (carries_content(kind) || body.len != 0) {
+    if (carries_content(kind) || message.body.len != 0) {
         ok = ok && add(?output.fields, field.CONTENT_LENGTH,
-            view.view(?output.length[0], decimal(?output.length[0], body.len)));
+            view.view(?output.length[0], decimal(?output.length[0], message.body.len)));
     }
     ret ok;
 }
@@ -437,19 +381,17 @@ fun pseudo(name: str, value: view.View) field.Field {
 # write a request's head as http/2 and http/3 carry one: the pseudo-fields, and
 # then every field but `host`, which `:authority` stands for
 # ---
-# section:    the request's fields
-# kind:       its method
-# target_url: where it goes
-# output:     room for STREAM_FIELDS, which point into the section
-# ret:        how many were written
-pub fun stream_head(section: *Section, kind: method.Kind, target_url: Target,
-    output: *field.Field) usize {
+# section: the request's fields
+# message: the request
+# output:  room for STREAM_FIELDS, which point into the section
+# ret:     how many were written
+pub fun stream_head(section: *Section, message: *Message, output: *field.Field) usize {
     var scheme: view.View = view.view("http", 4);
-    if (target_url.secure) { scheme = view.view("https", 5); }
-    output[0] = pseudo(":method", method.from_kind(kind).token);
+    if (message.target.secure) { scheme = view.view("https", 5); }
+    output[0] = pseudo(":method", method.from_kind(message.method).token);
     output[1] = pseudo(":scheme", scheme);
     output[2] = pseudo(":authority", view.view(?section.host[0], section.host_len));
-    output[3] = pseudo(":path", target_url.path);
+    output[3] = pseudo(":path", message.target.path);
 
     var i: usize = 1;
     for (i < section.fields.len) {
@@ -473,34 +415,26 @@ pub rec Encoded {
 # then as much of the body as there is room for. the connection stays open for
 # the next request unless the peer closes it
 # ---
-# kind:         the method
-# target_url:   where the request goes
-# headers:      the caller's fields
-# header_count: how many
-# body:         the content, empty for none
-# user_agent:   the client's user-agent
-# output:       where the request is written
-# capacity:     how many bytes output holds, which the head has to fit
-# ret:          what was written
-pub fun encode_request(kind: method.Kind, target_url: Target,
-    headers: *field.Field, header_count: usize, body: view.View,
-    user_agent: view.View, output: *u8, capacity: usize) Encoded {
+# message:  the request
+# output:   where the request is written
+# capacity: how many bytes output holds, which the head has to fit
+# ret:      what was written
+pub fun encode_request(message: *Message, output: *u8, capacity: usize) Encoded {
     var section: Section;
-    if (!compose(?section, kind, target_url, headers, header_count, body, user_agent)) { ret Encoded{}; }
+    if (!compose(?section, message)) { ret Encoded{}; }
 
     # the request target is the url's path and query, in origin form
-    var query_at: usize = 0;
-    for (query_at < target_url.path.len && target_url.path.data[query_at] != '?') { query_at = query_at + 1; }
+    val path:     view.View = message.target.path;
+    val body:     view.View = message.body;
+    var query_at: usize     = 0;
+    for (query_at < path.len && path.data[query_at] != '?') { query_at = query_at + 1; }
     var query: view.View = view.view(nil, 0);
-    if (query_at < target_url.path.len) {
-        query = view.view(?target_url.path.data[query_at + 1], target_url.path.len - query_at - 1);
-    }
-    val request_target: target.Target = target.origin(target_url.path,
-        view.view(target_url.path.data, query_at), query);
+    if (query_at < path.len) { query = view.view(?path.data[query_at + 1], path.len - query_at - 1); }
+    val request_target: target.Target = target.origin(path, view.view(path.data, query_at), query);
 
     var scratch: [MAX_HEAD_BYTES]u8;
     var s:       serializer.Serializer;
-    if (!serializer.init_request(?s, message.version_h1(1, 1), method.from_kind(kind),
+    if (!serializer.init_request(?s, h1_message.version_h1(1, 1), method.from_kind(message.method),
         request_target, ?section.fields, nil, ?scratch[0], MAX_HEAD_BYTES)) { ret Encoded{}; }
 
     val w:      serializer.Write = serializer.write(?s, output, capacity, body.data, body.len, true);
@@ -565,55 +499,71 @@ fun reads(text: str, request: method.Kind, eof: bool, output: *Parsed, data: *[2
     ret read(?r, ?data[0][0], load(?data[0][0], text), eof, output);
 }
 
-test split_url__host_port_and_path {
-    var t: Target;
-    if (!split_url(view.view("https://acme.example/dir?q=1", 28), ?t)) { ret 1; }
-    if (!view.view_eq_str(t.host, "acme.example") || t.port != 443
-        || !t.secure || !view.view_eq_str(t.path, "/dir?q=1")) { ret 2; }
-    if (!split_url(view.view("http://127.0.0.1:14001/dir", 26), ?t))   { ret 3; }
-    if (t.port != 14001 || t.secure)                                   { ret 4; }
-    if (!split_url(view.view("https://acme.example", 20), ?t))         { ret 5; }
-    if (!view.view_eq_str(t.path, "/"))                                { ret 6; }
-    if (split_url(view.view("https://user@acme.example/dir", 29), ?t)) { ret 7; }
-    if (split_url(view.view("ftp://acme.example/dir", 22), ?t))        { ret 8; }
+#[testing]
+fun message_to(kind: method.Kind, to: str) Message {
+    var value: Message;
+    value.method = kind;
+    url.split(view.view(to, str_len(to)), ?value.target);
+    ret value;
 }
 
 test encode_request__writes_the_clients_fields {
-    var t: Target;
-    if (!split_url(view.view("http://127.0.0.1:14001/order?x=1", 32), ?t)) { ret 1; }
     var headers: [1]field.Field;
     headers[0] = field.Field{name: view.view("content-type", 12),
         value: view.view("text/plain", 10), sensitive: false};
+    var value: Message = message_to(method.POST, "http://127.0.0.1:14001/order?x=1");
+    value.headers      = ?headers[0];
+    value.header_count = 1;
+    value.body         = view.view("hi", 2);
+    value.user_agent   = view.view("fetch", 5);
     var out:     [512]u8;
-    val written: usize = encode_request(method.POST, t, ?headers[0], 1,
-        view.view("hi", 2), view.view("fetch", 5), ?out[0], 512).length;
-    if (written == 0) { ret 2; }
+    val written: usize = encode_request(?value, ?out[0], 512).length;
+    if (!view.view_eq_str(view.view(?out[0], written),
+        "POST /order?x=1 HTTP/1.1\r\nhost: 127.0.0.1:14001\r\nuser-agent: fetch\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nhi")) { ret 1; }
+}
 
-    val wire: view.View = view.view(?out[0], written);
-    if (!view.view_eq_str(wire,
-        "POST /order?x=1 HTTP/1.1\r\nhost: 127.0.0.1:14001\r\nuser-agent: fetch\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nhi")) { ret 3; }
+test encode_request__leaves_out_what_another_origin_must_not_see {
+    var headers: [5]field.Field;
+    headers[0] = field.Field{name: view.view("Authorization", 13), value: view.view("x", 1), sensitive: false};
+    headers[1] = field.Field{name: view.view("cookie", 6), value: view.view("x", 1), sensitive: false};
+    headers[2] = field.Field{name: view.view("x-key", 5), value: view.view("x", 1), sensitive: true};
+    headers[3] = field.Field{name: view.view("Content-Type", 12), value: view.view("x", 1), sensitive: false};
+    headers[4] = field.Field{name: view.view("accept", 6), value: view.view("*/*", 3), sensitive: false};
+    var value: Message = message_to(method.GET, "https://a.test/");
+    value.headers      = ?headers[0];
+    value.header_count = 5;
+    value.estranged    = true;
+    var out: [512]u8;
+    if (!view.view_eq_str(view.view(?out[0], encode_request(?value, ?out[0], 512).length),
+        "GET / HTTP/1.1\r\nhost: a.test\r\nContent-Type: x\r\naccept: */*\r\n\r\n")) { ret 1; }
+    value.estranged = false;
+    value.emptied   = true;
+    if (!view.view_eq_str(view.view(?out[0], encode_request(?value, ?out[0], 512).length),
+        "GET / HTTP/1.1\r\nhost: a.test\r\nAuthorization: x\r\ncookie: x\r\nx-key: x\r\naccept: */*\r\n\r\n")) { ret 2; }
 }
 
 test encode_request__refuses_framing_fields_and_overflow {
-    var t: Target;
-    if (!split_url(view.view("https://api.example/x", 21), ?t)) { ret 1; }
     var out:    [256]u8;
     var header: [1]field.Field;
     header[0] = field.Field{name: view.view("Content-Length", 14), value: view.view("1", 1), sensitive: false};
-    if (encode_request(method.POST, t, ?header[0], 1, view.view("ab", 2), view.view(nil, 0), ?out[0], 256).length != 0) { ret 2; }
-    if (encode_request(method.GET, t, nil, 0, view.view("ab", 2), view.view(nil, 0), ?out[0], 256).length != 0)         { ret 3; }
-    if (encode_request(method.GET, t, nil, 0, view.view(nil, 0), view.view(nil, 0), ?out[0], 16).length != 0)           { ret 4; }
+    var value: Message = message_to(method.POST, "https://api.example/x");
+    value.headers      = ?header[0];
+    value.header_count = 1;
+    if (encode_request(?value, ?out[0], 256).length != 0) { ret 1; }
+    value      = message_to(method.GET, "https://api.example/x");
+    value.body = view.view("ab", 2);
+    if (encode_request(?value, ?out[0], 256).length != 0) { ret 2; }
+    value.body = view.view(nil, 0);
+    if (encode_request(?value, ?out[0], 16).length != 0) { ret 3; }
 }
 
 test encode_request__leaves_a_long_body_with_its_caller {
-    var t:    Target;
-    var out:  [256]u8;
-    var body: [1000]u8;
-    split_url(view.view("https://a.test/", 15), ?t);
-    val part: Encoded = encode_request(method.POST, t, nil, 0, view.view(?body[0], 1000),
-        view.view(nil, 0), ?out[0], 256);
-    val bare: Encoded = encode_request(method.POST, t, nil, 0, view.view(?body[0], 1000),
-        view.view(nil, 0), ?out[0], part.length - part.body);
+    var out:   [256]u8;
+    var body:  [1000]u8;
+    var value: Message = message_to(method.POST, "https://a.test/");
+    value.body = view.view(?body[0], 1000);
+    val part: Encoded = encode_request(?value, ?out[0], 256);
+    val bare: Encoded = encode_request(?value, ?out[0], part.length - part.body);
     if (part.length != 256 || part.body == 0)                     { ret 1; }
     if (bare.length != part.length - part.body || bare.body != 0) { ret 2; }
 }

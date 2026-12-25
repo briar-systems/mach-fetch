@@ -77,6 +77,33 @@ nothing to give yet. Deliver the runtime's completions with `turn` before
 asking.
 
 
+## Redirects and retries
+
+Neither happens unless the request asks for it.
+
+```mach
+var ask: client.Request = client.request(method.GET, view.view("https://example.com/", 20));
+ask.redirects = redirect.up_to(5);
+ask.retries   = retry.up_to(3);
+```
+
+- **Redirects.** A 303 becomes a `GET`, as a 301 or 302 does for a `POST`, and a
+  307 or 308 repeats the method and body. `authorization`, `cookie` and every
+  field marked `sensitive` stay behind once a redirect leaves the origin the
+  request was written for. One from `https` to `http` is refused unless
+  `redirects.downgrade` allows it. One past the limit, refused, or to what is no
+  http url fails with `CAUSE_REDIRECT`. `Response.url` says which url answered.
+- **Retries.** A request is sent again when the origin could not be reached, and
+  when the connection was lost before any of a response, or the answer was a 429 or
+  503, if it is `replay_safe`. The wait between two attempts doubles, and
+  `retry-after` makes it longer. An answer that asks for more than
+  `retries.longest_ns` is the caller's, as is the last one. The stage is `WAITING`
+  meanwhile.
+- **All of it within the request's timeout.** A wait that would outlast it is not
+  begun. The url a redirect leads to is kept in the request
+  buffer, beside the request itself.
+
+
 ## Server-sent events
 
 `fetch.events` decodes `text/event-stream` from pieces of any size. It does no
@@ -148,7 +175,8 @@ steps that never wait, for a thread with other work.
 - **Sending again.** A request goes out a second time, on another connection,
   when the peer has said it did not process it, or when a kept connection turns
   out closed before anything of a response arrived and the request is safe to
-  send twice. It is tried a few times at most, and within its timeout.
+  send twice. It is tried a few times at most, and within its timeout. More than
+  that is up to the caller, see [below](#redirects-and-retries).
 - **Routes.** `route` sends one host's requests to a fixed endpoint. They are
   still verified for the URL's host, or go in cleartext to a front end that
   terminates TLS for it.
@@ -156,7 +184,7 @@ steps that never wait, for a thread with other work.
   `CAUSE_TRUST` without anchors, `CAUSE_UNTRUSTED` for a peer that does not
   verify, `CAUSE_HANDSHAKE` for any other failure of TLS, `CAUSE_PROTOCOL` for
   a malformed response, `CAUSE_TOO_LARGE` for one past a limit,
-  `CAUSE_VERSION` and `CAUSE_TIMEOUT`.
+  `CAUSE_REDIRECT` for one not followed, `CAUSE_VERSION` and `CAUSE_TIMEOUT`.
 - **Memory.** A loop and its exchanges stay where they were made while in use,
   and the anchors stay unchanged while the loop is open. What a request points
   at, its headers included, lives until the exchange completes. A response

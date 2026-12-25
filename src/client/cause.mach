@@ -28,10 +28,14 @@ pub val HANDSHAKE: Cause = 10;
 # name the host
 pub val UNTRUSTED: Cause = 11;
 # the request is not one the client sends: a field it owns, an invalid field,
-# a body on a get, or a head longer than the request buffer holds
+# a body on a get, or a head longer than the request buffer holds, which the url
+# of a redirect takes a part of
 pub val REQUEST: Cause = 12;
 # there is no memory for another connection, or every TLS session in the process
 # is in use
 pub val CAPACITY: Cause = 13;
 # the version of http the request asks for is not one its origin speaks
 pub val VERSION: Cause = 14;
+# a redirect led nowhere the client goes: past the request's limit, from https to
+# http, or to what is no http url
+pub val REDIRECT: Cause = 15;

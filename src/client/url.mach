@@ -1,0 +1,377 @@
+# the urls a client goes to
+#
+# `split` takes an absolute url apart into what a connection and a request need.
+# `resolve` makes the absolute url that a reference in a response leads to, as rfc
+# 3986 section 5 has it.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view;
+
+pub val MAX_HOST_BYTES:     usize = 253;
+pub val DEFAULT_HTTP_PORT:  u16   = 80;
+pub val DEFAULT_HTTPS_PORT: u16   = 443;
+
+val HTTP:  str = "http://";
+val HTTPS: str = "https://";
+
+# an absolute url reduced to what a connection needs. its views point into the url
+# ---
+# host:   the host, without its port
+# path:   the path and query, never empty
+# port:   the port, the scheme's own where the url has none
+# secure: whether it is an https url
+pub rec Target {
+    host:   view.View;
+    path:   view.View;
+    port:   u16;
+    secure: bool;
+}
+
+fun lower(c: u8) u8 {
+    if (c >= 'A' && c <= 'Z') { ret c + 32; }
+    ret c;
+}
+
+fun digit(c: u8) bool {
+    ret c >= '0' && c <= '9';
+}
+
+# whether a byte is one that text is written with
+fun visible(c: u8) bool {
+    ret c > ' ' && c < 0x7f;
+}
+
+fun starts(text: view.View, prefix: str) bool {
+    val length: usize = str_len(prefix);
+    if (length > text.len) { ret false; }
+    var i: usize = 0;
+    for (i < length) {
+        if (lower(text.data[i]) != prefix[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the part of `text` from `at` on
+fun rest(text: view.View, at: usize) view.View {
+    if (at >= text.len) { ret view.view(nil, 0); }
+    ret view.view(?text.data[at], text.len - at);
+}
+
+# the part of `text` before `at`
+fun front(text: view.View, at: usize) view.View {
+    ret view.view(text.data, at);
+}
+
+# where the first of `a`, `b` or `c` stands in `text`, or its end
+fun find(text: view.View, a: u8, b: u8, c: u8) usize {
+    var i: usize = 0;
+    for (i < text.len && text.data[i] != a && text.data[i] != b && text.data[i] != c) { i = i + 1; }
+    ret i;
+}
+
+# reads `host`, or `host:port`. userinfo is refused rather than ignored, because
+# an authority the caller did not expect must never be reached with credentials
+# the caller did not intend
+fun split_authority(authority: view.View, output: *Target) bool {
+    var colon: usize = authority.len;
+    var i:     usize = 0;
+    for (i < authority.len) {
+        if (authority.data[i] == '@' || !visible(authority.data[i])) { ret false; }
+        if (authority.data[i] == ':')                                { colon = i; }
+        i = i + 1;
+    }
+    if (colon == 0 || colon > MAX_HOST_BYTES) { ret false; }
+    output.host = front(authority, colon);
+    if (colon == authority.len) { ret true; }
+
+    var port: usize = 0;
+    i = colon + 1;
+    if (i == authority.len) { ret false; }
+    for (i < authority.len) {
+        if (!digit(authority.data[i])) { ret false; }
+        port = port * 10 + (authority.data[i] - '0')::usize;
+        if (port > 65535) { ret false; }
+        i = i + 1;
+    }
+    if (port == 0) { ret false; }
+    output.port = port::u16;
+    ret true;
+}
+
+# split an absolute http or https url into its parts
+# ---
+# url:    the url. a fragment is left out
+# output: its parts, which point into it
+# ret:    whether it is one the client can go to
+pub fun split(url: view.View, output: *Target) bool {
+    if (output == nil) { ret false; }
+    @output = Target{};
+    if (url.data == nil) { ret false; }
+
+    var at: usize = 0;
+    if (starts(url, HTTPS)) {
+        output.secure = true;
+        output.port   = DEFAULT_HTTPS_PORT;
+        at            = str_len(HTTPS);
+    }
+    or (starts(url, HTTP)) {
+        output.port = DEFAULT_HTTP_PORT;
+        at          = str_len(HTTP);
+    }
+    or { ret false; }
+
+    val behind: view.View = rest(url, at);
+    val ends:   usize     = find(behind, '/', '?', '#');
+    if (!split_authority(front(behind, ends), output)) { ret false; }
+
+    val tail: view.View = rest(behind, ends);
+    output.path = front(tail, find(tail, '#', '#', '#'));
+    if (output.path.len == 0) { output.path = view.view("/", 1); }
+    ret output.path.data[0] == '/';
+}
+
+# whether two urls are of one origin
+pub fun same_origin(a: Target, b: Target) bool {
+    if (a.secure != b.secure || a.port != b.port || a.host.len != b.host.len) { ret false; }
+    var i: usize = 0;
+    for (i < a.host.len) {
+        if (lower(a.host.data[i]) != lower(b.host.data[i])) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# a url as it is put together
+# ---
+# data:     where it goes
+# capacity: the room there
+# len:      how much is written
+# root:     where its path begins
+# full:     something did not fit
+rec Writer {
+    data:     *u8;
+    capacity: usize;
+    len:      usize;
+    root:     usize;
+    full:     bool;
+}
+
+fun put(w: *Writer, c: u8) {
+    if (w.len == w.capacity) {
+        w.full = true;
+        ret;
+    }
+    w.data[w.len] = c;
+    w.len         = w.len + 1;
+}
+
+fun put_text(w: *Writer, text: view.View) {
+    var i: usize = 0;
+    for (i < text.len) {
+        put(w, text.data[i]);
+        i = i + 1;
+    }
+}
+
+val HEX: str = "0123456789ABCDEF";
+
+# a path or query, where what no url is written with is escaped
+fun put_escaped(w: *Writer, text: view.View) {
+    var i: usize = 0;
+    for (i < text.len) {
+        val c: u8 = text.data[i];
+        if (visible(c)) { put(w, c); }
+        or {
+            put(w, '%');
+            put(w, HEX[(c >> 4)::usize]);
+            put(w, HEX[(c & 15)::usize]);
+        }
+        i = i + 1;
+    }
+}
+
+fun put_port(w: *Writer, port: u16) {
+    var unit: u16 = 10000;
+    for (unit > port) { unit = unit / 10; }
+    for (unit != 0) {
+        put(w, '0' + (port / unit % 10)::u8);
+        unit = unit / 10;
+    }
+}
+
+# a path, with its `.` and `..` segments taken out
+# ---
+# w:       the url, whose path so far does not end in a slash
+# path:    the segments, whatever slash they begin with
+# goes_on: more segments follow, so the last of these is a directory
+fun put_path(w: *Writer, path: view.View, goes_on: bool) {
+    var left: view.View = path;
+    if (left.len != 0 && left.data[0] == '/') { left = rest(left, 1); }
+    or (left.len == 0 && goes_on)             { ret; }
+    for {
+        val ends:    usize     = find(left, '/', '/', '/');
+        val segment: view.View = front(left, ends);
+        val last:    bool      = ends == left.len;
+        val up:      bool      = view.view_eq_str(segment, "..");
+        if (up) {
+            for (w.len > w.root && w.data[w.len - 1] != '/') { w.len = w.len - 1; }
+            if (w.len > w.root) { w.len = w.len - 1; }
+        }
+        # a path that ends in a dot segment names the directory
+        if (up || view.view_eq_str(segment, ".")) {
+            if (last && !goes_on) { put(w, '/'); }
+        }
+        or {
+            put(w, '/');
+            put_escaped(w, segment);
+        }
+        if (last) { ret; }
+        left = rest(left, ends + 1);
+    }
+}
+
+# how long the scheme of a reference is, zero when it has none
+fun scheme_length(reference: view.View) usize {
+    val ends: usize = find(reference, ':', '/', '?');
+    if (ends == reference.len || reference.data[ends] != ':') { ret 0; }
+    var i: usize = 0;
+    for (i < ends) {
+        val c: u8 = lower(reference.data[i]);
+        if ((c < 'a' || c > 'z') && (i == 0 || !(digit(c) || c == '+' || c == '-' || c == '.'))) { ret 0; }
+        i = i + 1;
+    }
+    ret ends;
+}
+
+# write the absolute url that a reference leads to
+# ---
+# base:      the url of the response that has the reference
+# reference: an absolute url or one relative to `base`. its fragment is left out
+# output:    where the url goes. `reference` and `base` are not in it
+# capacity:  the room there
+# ret:       how long it is, or zero when it does not fit or is not one the client
+#            can go to
+pub fun resolve(base: Target, reference: view.View, output: *u8, capacity: usize) usize {
+    var w:      Writer    = Writer{data: output, capacity: capacity};
+    var left:   view.View = front(reference, find(reference, '#', '#', '#'));
+    var secure: bool      = base.secure;
+
+    val scheme: usize = scheme_length(left);
+    if (scheme != 0) {
+        secure = starts(left, HTTPS);
+        if (!secure && !starts(left, HTTP)) { ret 0; }
+        left = rest(left, scheme + 1);
+    }
+    if (secure) { put_text(?w, view.view(HTTPS, str_len(HTTPS))); }
+    or          { put_text(?w, view.view(HTTP, str_len(HTTP))); }
+
+    # with an authority of its own, nothing of the base's path counts
+    val elsewhere: bool = left.len >= 2 && left.data[0] == '/' && left.data[1] == '/';
+    if (elsewhere) {
+        left = rest(left, 2);
+        val ends: usize = find(left, '/', '?', '?');
+        put_text(?w, front(left, ends));
+        left = rest(left, ends);
+    }
+    or {
+        put_text(?w, base.host);
+        if (secure && base.port != DEFAULT_HTTPS_PORT || !secure && base.port != DEFAULT_HTTP_PORT) {
+            put(?w, ':');
+            put_port(?w, base.port);
+        }
+    }
+    w.root = w.len;
+
+    val query_at:   usize     = find(left, '?', '?', '?');
+    val path:       view.View = front(left, query_at);
+    val base_query: usize     = find(base.path, '?', '?', '?');
+    var query:      view.View = rest(left, query_at);
+    if (path.len == 0 && !elsewhere) {
+        put_path(?w, front(base.path, base_query), false);
+        if (query.len == 0) { query = rest(base.path, base_query); }
+    }
+    or {
+        if (path.len != 0 && path.data[0] != '/') {
+            var directory: usize = base_query;
+            for (directory != 0 && base.path.data[directory - 1] != '/') { directory = directory - 1; }
+            if (directory != 0) { put_path(?w, front(base.path, directory - 1), true); }
+        }
+        put_path(?w, path, false);
+    }
+    put_escaped(?w, query);
+
+    var whole: Target;
+    if (w.full || !split(view.view(output, w.len), ?whole)) { ret 0; }
+    ret w.len;
+}
+
+test split__origins_and_paths {
+    var t: Target;
+    if (!split(view.view("https://acme.example/dir?q=1", 28), ?t)) { ret 1; }
+    if (!view.view_eq_str(t.host, "acme.example") || t.port != 443
+        || !t.secure || !view.view_eq_str(t.path, "/dir?q=1")) { ret 2; }
+    if (!split(view.view("http://127.0.0.1:14001/dir", 26), ?t))   { ret 3; }
+    if (t.port != 14001 || t.secure)                               { ret 4; }
+    if (!split(view.view("https://acme.example", 20), ?t))         { ret 5; }
+    if (!view.view_eq_str(t.path, "/"))                            { ret 6; }
+    if (split(view.view("https://user@acme.example/dir", 29), ?t)) { ret 7; }
+    if (split(view.view("ftp://acme.example/dir", 22), ?t))        { ret 8; }
+    if (!split(view.view("HTTPS://acme.example/a#b", 24), ?t)
+        || !view.view_eq_str(t.path, "/a")) { ret 9; }
+    if (split(view.view("https://acme example/", 21), ?t)) { ret 10; }
+    if (split(view.view("https://acme.example:0/", 23), ?t)
+        || split(view.view("https://acme.example:/", 22), ?t)
+        || split(view.view("https://:80/", 12), ?t)) { ret 11; }
+}
+
+#[testing]
+fun leads(base: str, reference: str, to: str) bool {
+    var from:   Target;
+    var output: [128]u8;
+    if (!split(view.view(base, str_len(base)), ?from)) { ret false; }
+    val length: usize = resolve(from, view.view(reference, str_len(reference)), ?output[0], 128);
+    ret view.view_eq_str(view.view(?output[0], length), to);
+}
+
+test resolve__what_a_reference_leads_to {
+    val base: str = "http://a/b/c/d;p?q";
+    if (!leads(base, "g", "http://a/b/c/g"))               { ret 1; }
+    if (!leads(base, "./g/", "http://a/b/c/g/"))           { ret 2; }
+    if (!leads(base, "/g", "http://a/g"))                  { ret 3; }
+    if (!leads(base, "//g", "http://g/"))                  { ret 4; }
+    if (!leads(base, "?y", "http://a/b/c/d;p?y"))          { ret 5; }
+    if (!leads(base, "g?y#s", "http://a/b/c/g?y"))         { ret 6; }
+    if (!leads(base, "", "http://a/b/c/d;p?q"))            { ret 7; }
+    if (!leads(base, ".", "http://a/b/c/"))                { ret 8; }
+    if (!leads(base, "..", "http://a/b/"))                 { ret 9; }
+    if (!leads(base, "../../../g", "http://a/g"))          { ret 10; }
+    if (!leads(base, "/./g/../h", "http://a/h"))           { ret 11; }
+    if (!leads(base, "g;x=1/../y", "http://a/b/c/y"))      { ret 12; }
+    if (!leads(base, "g?y/../x", "http://a/b/c/g?y/../x")) { ret 13; }
+    if (!leads(base, "/a//b/", "http://a/a//b/"))          { ret 14; }
+
+    # the scheme and port are the base's unless the reference has its own
+    if (!leads("https://a:8443/x", "y", "https://a:8443/y"))              { ret 15; }
+    if (!leads("https://a:8443/x", "HTTP://b/y", "http://b/y"))           { ret 16; }
+    if (!leads("https://a/x", "//b:81?z", "https://b:81/?z"))             { ret 17; }
+    if (!leads("http://a/x", "/caf\xc3\xa9 b", "http://a/caf%C3%A9%20b")) { ret 18; }
+}
+
+test resolve__refuses_what_it_cannot_go_to {
+    val base: str = "https://a.test/x";
+    if (!leads(base, "ftp://b/y", "") || !leads(base, "mailto:b", ""))           { ret 1; }
+    if (!leads(base, "https://user:pass@b/", "") || !leads(base, "https:/", "")) { ret 2; }
+
+    # a url that does not fit is none
+    var from:   Target;
+    var output: [18]u8;
+    split(view.view(base, str_len(base)), ?from);
+    if (resolve(from, view.view("/abc", 4), ?output[0], 18) != 18) { ret 3; }
+    if (resolve(from, view.view("/abcd", 5), ?output[0], 18) != 0) { ret 4; }
+}

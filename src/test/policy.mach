@@ -1,0 +1,283 @@
+# what a request does by itself: redirects it follows and attempts it makes
+
+#[testing]
+use fetch.client;
+#[testing]
+use fetch.client.redirect;
+#[testing]
+use fetch.client.retry;
+#[testing]
+use fetch.clock;
+#[testing]
+use fetch.test.script;
+#[testing]
+use http.core.field;
+#[testing]
+use http.core.method;
+#[testing]
+use std.chrono.time;
+#[testing]
+use std.net.ip;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
+#[testing]
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.view;
+
+#[testing]
+val OK_HI: str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+
+test redirects__one_is_a_response_unless_they_are_asked_for {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 302 Found\r\nlocation: /b\r\ncontent-length: 0\r\n\r\n");
+    if (!script.start(?server)) { ret 2; }
+    val value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:@/a", server.port);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || !script.answered(?asker, 302, "", "http://127.0.0.1:@/a", server.port)) { ret 3; }
+    script.end(?server);
+    if (!script.close(?asker)) { ret 4; }
+}
+
+test redirects__a_post_becomes_a_get_on_the_same_connection {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 307 Temporary Redirect\r\nlocation: b\r\ncontent-length: 4\r\n\r\ngone");
+    script.then(?server, "HTTP/1.1 303 See Other\r\nlocation: ../d?e#f\r\ncontent-length: 4\r\n\r\ngone");
+    script.then(?server, OK_HI);
+    if (!script.start(?server)) { ret 2; }
+
+    var fields: [2]field.Field;
+    fields[0] = field.Field{name: view.view("content-type", 12), value: view.view("text/plain", 10)};
+    fields[1] = field.Field{name: view.view("authorization", 13), value: view.view("key", 3)};
+    var value: client.Request = script.ask(?asker, method.POST, "http://127.0.0.1:@/x/a", server.port);
+    value.headers      = ?fields[0];
+    value.header_count = 2;
+    value.body         = view.view("body", 4);
+    value.redirects    = redirect.up_to(2);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || !script.answered(?asker, 200, "hi", "http://127.0.0.1:@/d?e", server.port)) { ret 3; }
+    script.end(?server);
+
+    # the first asked for the same again, and the second for a look elsewhere
+    if (!script.heard(?server, 1, "POST /x/b HTTP/1.1\r\n") || !script.heard(?server, 1, "\r\n\r\nbody")) { ret 4; }
+    if (!script.heard(?server, 2, "GET /d?e HTTP/1.1\r\n") || script.heard(?server, 2, "content-")
+        || script.heard(?server, 2, "body") || !script.heard(?server, 2, "authorization: key\r\n")) { ret 5; }
+    if (server.accepted != 1)  { ret 6; }
+    if (!script.close(?asker)) { ret 7; }
+}
+
+test redirects__another_origin_sees_no_credentials {
+    var first:  script.Server;
+    var second: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?first) || !script.listen(?second) || !script.open(?asker)) { ret 1; }
+    first.other = second.port;
+    script.then(?first, "HTTP/1.1 301 Moved Permanently\r\nlocation: http://127.0.0.1:@/b\r\nconnection: close\r\n\r\nuntil the close");
+    script.then(?second, OK_HI);
+    if (!script.start(?first) || !script.start(?second)) { ret 2; }
+
+    var fields: [3]field.Field;
+    fields[0] = field.Field{name: view.view("cookie", 6), value: view.view("a=b", 3)};
+    fields[1] = field.Field{name: view.view("x-key", 5), value: view.view("key", 3), sensitive: true};
+    fields[2] = field.Field{name: view.view("accept", 6), value: view.view("*/*", 3)};
+    var value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:@/a", first.port);
+    value.headers      = ?fields[0];
+    value.header_count = 3;
+    value.redirects    = redirect.up_to(5);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || !script.answered(?asker, 200, "hi", "http://127.0.0.1:@/b", second.port)) { ret 3; }
+    script.end(?first);
+    script.end(?second);
+    if (!script.heard(?first, 0, "cookie: a=b\r\n") || !script.heard(?first, 0, "x-key: key\r\n")) { ret 4; }
+    if (script.heard(?second, 0, "cookie") || script.heard(?second, 0, "x-key"))                   { ret 5; }
+    if (!script.heard(?second, 0, "accept: */*\r\n"))                                              { ret 6; }
+    if (!script.close(?asker))                                                                     { ret 7; }
+}
+
+test redirects__a_loop_ends_at_the_limit {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    var i: usize = 0;
+    for (i < 4) {
+        script.then(?server, "HTTP/1.1 302 Found\r\nlocation: /a\r\ncontent-length: 0\r\n\r\n");
+        i = i + 1;
+    }
+    if (!script.start(?server)) { ret 2; }
+    var value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:@/a", server.port);
+    value.redirects = redirect.up_to(3);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_REDIRECT) { ret 3; }
+    script.end(?server);
+    if (server.served != 4)    { ret 4; }
+    if (!script.close(?asker)) { ret 5; }
+}
+
+# an https url, which a front end in cleartext answers with a redirect to http
+#[testing]
+fun downgraded(allowed: bool) i32 {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    server.other = server.port;
+    script.then(?server, "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:@/b\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+    if (allowed) { script.then(?server, OK_HI); }
+    if (!script.start(?server)
+        || !client.route(client.client(?asker.loop), view.view("a.test", 6),
+        client.cleartext_origin(ip.endpoint(127, 0, 0, 1, server.port)))) { ret 2; }
+
+    var value: client.Request = script.ask(?asker, method.GET, "https://a.test/a", 0);
+    value.redirects = redirect.Policy{limit: 3, downgrade: allowed};
+    val status: client.Status = client.fetch(?asker.loop, ?asker.exchange, value);
+    if (allowed && (status != client.OK
+        || !script.answered(?asker, 200, "hi", "http://127.0.0.1:@/b", server.port))) { ret 3; }
+    if (!allowed && (status != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_REDIRECT)) { ret 4; }
+    script.end(?server);
+    if (!script.close(?asker)) { ret 5; }
+    ret 0;
+}
+
+test redirects__none_from_https_to_http {
+    ret downgraded(false);
+}
+
+test redirects__from_https_to_http_when_allowed {
+    ret downgraded(true);
+}
+
+test redirects__a_streamed_response_is_the_last_one {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 308 Permanent Redirect\r\nlocation: /b\r\ncontent-length: 4\r\n\r\ngone");
+    script.then(?server, OK_HI);
+    if (!script.start(?server)) { ret 2; }
+    var value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:@/a", server.port);
+    value.streamed  = true;
+    value.redirects = redirect.up_to(1);
+    var piece: view.View;
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || client.response(?asker.exchange).status != 200) { ret 3; }
+    if (client.fetch_body(?asker.loop, ?asker.exchange, ?piece) != client.OK
+        || !view.view_eq_str(piece, "hi")
+        || client.fetch_body(?asker.loop, ?asker.exchange, ?piece) != client.END) { ret 4; }
+    script.end(?server);
+    if (server.accepted != 1)  { ret 5; }
+    if (!script.close(?asker)) { ret 6; }
+}
+
+#[testing]
+fun patient(attempts: usize) retry.Policy {
+    ret retry.Policy{attempts: attempts, wait_ns: 2000000, longest_ns: 1500000000};
+}
+
+test retries__a_busy_origin_is_asked_again_when_it_says {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 4\r\n\r\nbusy");
+    script.then(?server, "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\n\r\nbusy");
+    script.then(?server, OK_HI);
+    if (!script.start(?server)) { ret 2; }
+    var value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:@/a", server.port);
+    value.retries = patient(3);
+    val began: time.Instant = clock.instant();
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || !script.answered(?asker, 200, "hi", "http://127.0.0.1:@/a", server.port)) { ret 3; }
+    if (clock.between_ns(began, clock.instant()) < 1000000000) { ret 4; }
+    script.end(?server);
+    if (server.accepted != 1)  { ret 5; }
+    if (!script.close(?asker)) { ret 6; }
+}
+
+# a busy answer that is the caller's to deal with
+#[testing]
+fun kept(kind: method.Kind, reply: str) i32 {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, reply);
+    if (!script.start(?server)) { ret 2; }
+    var value: client.Request = script.ask(?asker, kind, "http://127.0.0.1:@/a", server.port);
+    value.retries = patient(3);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || !script.answered(?asker, 503, "busy", "http://127.0.0.1:@/a", server.port)) { ret 3; }
+    script.end(?server);
+    if (!script.close(?asker)) { ret 4; }
+    ret 0;
+}
+
+test retries__not_after_longer_than_the_policy_waits {
+    ret kept(method.GET, "HTTP/1.1 503 Service Unavailable\r\nretry-after: 2\r\ncontent-length: 4\r\n\r\nbusy");
+}
+
+test retries__not_what_is_unsafe_to_send_twice {
+    ret kept(method.POST, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\nbusy");
+}
+
+# a peer that takes a request and closes without a word
+#[testing]
+fun dropped(kind: method.Kind, answered: bool) i32 {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "");
+    if (answered)               { script.then(?server, OK_HI); }
+    if (!script.start(?server)) { ret 2; }
+    var value: client.Request = script.ask(?asker, kind, "http://127.0.0.1:@/a", server.port);
+    value.retries = patient(2);
+    val status: client.Status = client.fetch(?asker.loop, ?asker.exchange, value);
+    if (answered && status != client.OK) { ret 3; }
+    if (!answered && (status != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_READ)) { ret 4; }
+    script.end(?server);
+    if (!script.close(?asker)) { ret 5; }
+    ret 0;
+}
+
+test retries__a_lost_connection_when_that_is_safe {
+    val got: i32 = dropped(method.GET, true);
+    if (got != 0) { ret got; }
+    ret dropped(method.POST, false);
+}
+
+test retries__a_connection_refused_whatever_is_asked {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker) || !script.start(?server)) { ret 1; }
+    script.end(?server);
+    var value: client.Request = script.ask(?asker, method.POST, "http://127.0.0.1:@/a", server.port);
+    value.retries = patient(4);
+
+    # one wait after another shows as the exchange WAITING
+    var waits: usize = 0;
+    var was:   client.Stage;
+    client.begin(?asker.exchange, client.client(?asker.loop), value, clock.instant());
+    for (client.poll(?asker.exchange, clock.instant()) == client.PENDING) {
+        val now: client.Stage = client.stage(?asker.exchange);
+        if (now == client.WAITING && was != client.WAITING) { waits = waits + 1; }
+        was = now;
+        client.turn(?asker.loop, 50);
+    }
+    if (client.cause(?asker.exchange) != client.CAUSE_CONNECT || asker.exchange.repeats != 3) { ret 2; }
+    if (waits == 0)                                                                           { ret 3; }
+
+    # one given up while it waits leaves nothing behind
+    value.retries.wait_ns = 1500000000;
+    client.finish(?asker.exchange);
+    client.begin(?asker.exchange, client.client(?asker.loop), value, clock.instant());
+    for (client.poll(?asker.exchange, clock.instant()) == client.PENDING
+        && client.stage(?asker.exchange) != client.WAITING) { client.turn(?asker.loop, 50); }
+    if (client.stage(?asker.exchange) != client.WAITING || !script.close(?asker)) { ret 4; }
+}

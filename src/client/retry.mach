@@ -1,0 +1,84 @@
+# when a request that got no answer to use is sent again
+#
+# a caller says how often and how patiently. the rules here say how long to wait,
+# and `fetch.client` decides whether sending the request again does any harm.
+
+use http.core.field;
+use http.core.retry_after;
+use http.core.status;
+use std.chrono.time;
+use std.types.bool.bool;
+use std.types.size.usize;
+
+val DEFAULT_WAIT_NS:    u64 = 500000000;
+val DEFAULT_LONGEST_NS: u64 = 30000000000;
+val NANOSECONDS:        u64 = 1000000000;
+# doubling a wait more often than this only overflows
+val MOST_DOUBLINGS: usize = 20;
+
+# what a request does when the origin cannot be reached or is too busy
+# ---
+# attempts:   how often it is sent in all. once for zero or one
+# wait_ns:    the wait before the second attempt, which doubles before each next
+# longest_ns: the longest wait. a response that asks for more is the caller's
+pub rec Policy {
+    attempts:   usize;
+    wait_ns:    u64;
+    longest_ns: u64;
+}
+
+# a request is not sent again
+pub fun none() Policy {
+    ret Policy{};
+}
+
+# a request is sent up to `attempts` times in all, half a second apart at first and
+# half a minute at most
+pub fun up_to(attempts: usize) Policy {
+    ret Policy{attempts: attempts, wait_ns: DEFAULT_WAIT_NS, longest_ns: DEFAULT_LONGEST_NS};
+}
+
+# whether a response says that the origin would answer later
+pub fun busy(code: status.Status) bool {
+    ret code == status.TOO_MANY_REQUESTS || code == status.SERVICE_UNAVAILABLE;
+}
+
+# how long to wait before the next attempt. the second half of a wait is spread, so
+# that clients turned away together do not come back together
+# ---
+# policy: the caller's
+# made:   how many attempts have been made, at least one
+# now:    the time, whose smallest part is as good as chance
+# ret:    the wait in nanoseconds
+pub fun wait(policy: *Policy, made: usize, now: time.Instant) u64 {
+    var doublings: usize = made - 1;
+    if (doublings > MOST_DOUBLINGS) { doublings = MOST_DOUBLINGS; }
+    var span: u64 = policy.longest_ns;
+    if (policy.wait_ns < policy.longest_ns >> doublings) { span = policy.wait_ns << doublings; }
+    if (span < 2)                                        { ret span; }
+    ret span / 2 + (now.nsec::u64 * 2654435761) % (span / 2);
+}
+
+# how long a busy origin asks to be left alone, zero when it does not say
+pub fun asked(fields: *field.Fields) u64 {
+    val seconds: u64 = retry_after.seconds(fields);
+    if (seconds > 0xffffffffffffffff / NANOSECONDS) { ret 0xffffffffffffffff; }
+    ret seconds * NANOSECONDS;
+}
+
+test wait__doubles_up_to_the_longest {
+    var policy: Policy = Policy{attempts: 9, wait_ns: 1000, longest_ns: 5000};
+    var nsec:   i64    = 0;
+    for (nsec < 1000000000) {
+        val now:   time.Instant = time.Instant{sec: 0, nsec: nsec};
+        val first: u64          = wait(?policy, 1, now);
+        val third: u64          = wait(?policy, 3, now);
+        val last:  u64          = wait(?policy, 100, now);
+        if (first < 500 || first >= 1000)  { ret 1; }
+        if (third < 2000 || third >= 4000) { ret 2; }
+        if (last < 2500 || last >= 5000)   { ret 3; }
+        nsec = nsec + 1234567;
+    }
+    policy.wait_ns = 0;
+    if (wait(?policy, 5, time.Instant{sec: 0, nsec: 7}) != 0) { ret 4; }
+}
