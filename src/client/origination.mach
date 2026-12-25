@@ -23,8 +23,7 @@
 # threads share the table. a live slot belongs to the thread that claimed it.
 
 use crypto.contracts;
-use crypto.secret;
-use system_entropy: crypto.system.entropy;
+use fetch.client.proposal;
 use fetch.memory;
 use pki.cert;
 use A: std.allocator;
@@ -47,16 +46,15 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.view;
-use tls_buffer: tls.buffer;
-use tls_client: tls.client;
-use tls_clock:  tls.clock;
-use tls_config: tls.config;
-use tls_error:  tls.error;
-use tls_record: tls.record;
+use tls_buffer:    tls.buffer;
+use tls_client:    tls.client;
 #[testing]
-use tls_server: tls.server;
-use tls_stream: tls.stream;
-use tls.tls13;
+use tls_config:    tls.config;
+use tls_error:     tls.error;
+use tls_record:    tls.record;
+#[testing]
+use tls_server:    tls.server;
+use tls_stream:    tls.stream;
 use tls_transport: tls.transport;
 
 fun operation_ok(outcome: cancel.Operation) bool {
@@ -67,17 +65,10 @@ fun transition_ok(outcome: cancel.Transition) bool {
     ret (sel outcome.ok) && outcome.ok;
 }
 
-pub val WIRE_BYTES:            usize = tls_record.HEADER_SIZE + tls_record.MAX_CIPHERTEXT;
-pub val HANDSHAKE_INPUT_BYTES: usize = 16384;
+pub val WIRE_BYTES: usize = tls_record.HEADER_SIZE + tls_record.MAX_CIPHERTEXT;
 # what one session's TLS lane may hold: both record buffers, the handshake, and
 # a certificate chain on the oversize path, with room to spare
-pub val SESSION_BYTES:          usize = 262144;
-pub val HANDSHAKE_OUTPUT_BYTES: usize = 16384;
-pub val HELLO_BYTES:            usize = 8192;
-pub val PEER_PARAMETER_BYTES:   usize = 2048;
-pub val MAX_CHAIN_BYTES:        usize = 32768;
-pub val MAX_SERVER_NAME:        usize = 253;
-val     SIGNATURE_SCHEMES:      usize = 5;
+pub val SESSION_BYTES: usize = 262144;
 # shared by every client in the process. a slot takes no memory until it is used
 pub val MAX_SESSIONS: usize = 128;
 pub val NO_SESSION:   usize = MAX_SESSIONS;
@@ -88,15 +79,6 @@ pub def Lane: u8;
 pub val READING: Lane  = 0;
 pub val WRITING: Lane  = 1;
 val     LANES:   usize = 2;
-
-# the protocols a session offers its peer, of which the peer selects one
-# ---
-# h2:     http/2, which is offered first
-# http11: http/1.1
-pub rec Offer {
-    h2:     bool;
-    http11: bool;
-}
 
 pub def Selected: u8;
 # the peer named none, which leaves it at http/1.1
@@ -157,32 +139,23 @@ pub rec Handle {
 
 # the half that is never erased
 rec Session {
-    lower:           tls_transport.Transport;
-    configuration:   tls_config.ClientConfig;
-    engine:          tls_client.Handshake;
-    stream:          tls_stream.Stream;
-    entropy:         secret.Entropy;
-    clock:           tls_clock.Source;
-    memory:          memory.Memory;
-    borrower:        memory.Borrower;
-    account:         buffers.Account;
-    source:          buffers.Source;
-    secrets:         buffers.SecretSource;
-    versions:        [1]u16;
-    suites:          [3]tls13.CipherSuite;
-    groups:          [2]tls13.NamedGroup;
-    signatures:      [tls_config.MAX_SIGNATURE_SCHEMES]tls13.SignatureScheme;
-    alpn:            [2]tls_config.ProtocolName;
-    server_name:     [MAX_SERVER_NAME]u8;
-    server_name_len: usize;
-    root:            cancel.Scope;
-    lane_scopes:     [LANES]cancel.Scope;
-    root_live:       bool;
-    lane_live:       [LANES]bool;
-    engine_started:  bool;
-    stream_started:  bool;
-    memory_live:     bool;
-    account_open:    bool;
+    lower:          tls_transport.Transport;
+    proposal:       proposal.Proposal;
+    engine:         tls_client.Handshake;
+    stream:         tls_stream.Stream;
+    memory:         memory.Memory;
+    borrower:       memory.Borrower;
+    account:        buffers.Account;
+    source:         buffers.Source;
+    secrets:        buffers.SecretSource;
+    root:           cancel.Scope;
+    lane_scopes:    [LANES]cancel.Scope;
+    root_live:      bool;
+    lane_live:      [LANES]bool;
+    engine_started: bool;
+    stream_started: bool;
+    memory_live:    bool;
+    account_open:   bool;
 }
 
 var heap:       A.Allocator;
@@ -394,67 +367,6 @@ fun resume_woken(index: usize) {
     if (sessions[index].stream_started) { tls_stream.resume(?sessions[index].stream); }
 }
 
-fun limits() tls_config.Limits {
-    var value: tls_config.Limits = tls_config.production_limits();
-    value.max_peer_handshake_bytes = HANDSHAKE_INPUT_BYTES;
-    value.max_client_hello_bytes   = HELLO_BYTES;
-    value.max_client_flight_bytes  = HANDSHAKE_OUTPUT_BYTES;
-    value.max_server_flight_bytes  = HANDSHAKE_INPUT_BYTES;
-    value.max_chain_bytes          = MAX_CHAIN_BYTES;
-    value.max_ticket_bytes         = 4096;
-    ret value;
-}
-
-fun offer_protocols(index: usize, offer: Offer) usize {
-    var count: usize = 0;
-    if (offer.h2) {
-        sessions[index].alpn[count] = tls_config.ProtocolName{data: "h2", len: 2};
-        count                       = count + 1;
-    }
-    if (offer.http11) {
-        sessions[index].alpn[count] = tls_config.ProtocolName{data: "http/1.1", len: 8};
-        count                       = count + 1;
-    }
-    ret count;
-}
-
-fun configure(index: usize, trust: *cert.TrustStore, offer: Offer) {
-    sessions[index].versions[0]   = tls13.VERSION;
-    sessions[index].suites[0]     = tls13.AES_128_GCM_SHA256;
-    sessions[index].suites[1]     = tls13.AES_256_GCM_SHA384;
-    sessions[index].suites[2]     = tls13.CHACHA20_POLY1305_SHA256;
-    sessions[index].groups[0]     = tls13.X25519;
-    sessions[index].groups[1]     = tls13.SECP256R1;
-    sessions[index].signatures[0] = tls13.ED25519;
-    sessions[index].signatures[1] = tls13.ECDSA_SECP256R1_SHA256;
-    sessions[index].signatures[2] = tls13.ECDSA_SECP384R1_SHA384;
-    sessions[index].signatures[3] = tls13.RSA_PSS_RSAE_SHA256;
-    sessions[index].signatures[4] = tls13.RSA_PSS_RSAE_SHA384;
-    sessions[index].entropy       = system_entropy.make();
-    sessions[index].clock         = tls_clock.system();
-    var value: tls_config.ClientConfig;
-    value.server_name = contracts.Bytes{data: ?sessions[index].server_name[0],
-        len: sessions[index].server_name_len};
-    value.alpn                    = ?sessions[index].alpn[0];
-    value.alpn_len                = offer_protocols(index, offer);
-    value.trust                   = trust;
-    value.versions                = ?sessions[index].versions[0];
-    value.version_len             = 1;
-    value.suites                  = ?sessions[index].suites[0];
-    value.suite_len               = 3;
-    value.groups                  = ?sessions[index].groups[0];
-    value.group_len               = 2;
-    value.signatures              = ?sessions[index].signatures[0];
-    value.signature_len           = SIGNATURE_SCHEMES;
-    value.client_identity         = nil;
-    value.entropy                 = ?sessions[index].entropy;
-    value.entropy_context_size    = 0;
-    value.clock                   = ?sessions[index].clock;
-    value.sessions                = nil;
-    value.limits                  = limits();
-    sessions[index].configuration = value;
-}
-
 fun next_token(value: *Channel, lane: Lane) tls_transport.Token {
     var generation: u32 = value.token_generation + 1;
     if (generation == 0) { generation = 1; }
@@ -562,11 +474,9 @@ pub fun release(handle: Handle) bool {
 # there is nothing to verify against and the connection is refused. the
 # handshake runs in the write lane.
 pub fun begin(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
-    server_name: view.View, trust: *cert.TrustStore, offer: Offer, owner: ptr,
+    server_name: view.View, trust: *cert.TrustStore, offer: proposal.Offer, owner: ptr,
     notify: NotifyFun) Status {
-    if (output == nil || driver == nil || socket == nil || trust == nil
-        || trust.len == 0 || server_name.data == nil || server_name.len == 0
-        || server_name.len > MAX_SERVER_NAME || owner == nil
+    if (output == nil || driver == nil || socket == nil || owner == nil
         || notify::usize == 0) { ret INVALID; }
     @output = no_handle();
     val handle: Handle = acquire();
@@ -579,14 +489,8 @@ pub fun begin(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
     value.notify  = notify;
     value.binding = io_route.make((value)::ptr, settle, index);
     clear_session(index);
-    var i: usize = 0;
-    for (i < server_name.len) {
-        sessions[index].server_name[i] = server_name.data[i];
-        i                              = i + 1;
-    }
-    sessions[index].server_name_len = server_name.len;
-    configure(index, trust, offer);
-    if (!open_memory(index, (index::u64 << 32) | handle.generation::u64)) {
+    if (!proposal.make(?sessions[index].proposal, server_name, trust, offer)
+        || !open_memory(index, (index::u64 << 32) | handle.generation::u64)) {
         release(handle);
         ret FAILED;
     }
@@ -594,7 +498,7 @@ pub fun begin(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
     extra.kind = 0;
     extra.data = contracts.Bytes{data: nil, len: 0};
     if (!tls_client.init(?sessions[index].engine,
-        ?sessions[index].configuration, lease(index), extra, 0)) {
+        ?sessions[index].proposal.configuration, lease(index), extra, 0)) {
         release(handle);
         ret FAILED;
     }
@@ -776,24 +680,5 @@ test acquire__bounded_reusable_stale_safe {
         i = i + 1;
     }
     if (live() != before) { ret 8; }
-    ret 0;
-}
-
-test configure__signature_schemes {
-    configure(0, nil, Offer{h2: true, http11: true});
-    val value: tls_config.ClientConfig = sessions[0].configuration;
-    if (value.signatures != ?sessions[0].signatures[0]
-        || value.signature_len != SIGNATURE_SCHEMES
-        || SIGNATURE_SCHEMES > tls_config.MAX_SIGNATURE_SCHEMES) {
-        ret 1;
-    }
-    if (value.signatures[0] != tls13.ED25519
-        || value.signatures[1] != tls13.ECDSA_SECP256R1_SHA256
-        || value.signatures[2] != tls13.ECDSA_SECP384R1_SHA384
-        || value.signatures[3] != tls13.RSA_PSS_RSAE_SHA256
-        || value.signatures[4] != tls13.RSA_PSS_RSAE_SHA384) { ret 2; }
-    if (value.group_len != 2 || value.groups[0] != tls13.X25519
-        || value.groups[1] != tls13.SECP256R1) { ret 3; }
-    if (value.client_identity != nil) { ret 4; }
     ret 0;
 }

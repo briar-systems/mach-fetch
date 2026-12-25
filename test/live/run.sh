@@ -9,6 +9,7 @@ work="$(mktemp -d)"
 server=""
 trap '[ -z "$server" ] || kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
 
+mach dep pull . >/dev/null
 mach build . -p "${PROFILE:-debug}"
 
 # a root and a leaf for localhost, which it signs
@@ -84,14 +85,25 @@ for _ in $(seq 50); do
 done
 grep -q 'hedge: ready' "$work/hedge.log" || { cat "$work/hedge.log"; exit 1; }
 
-failed=0
+# every leg is a client of its own, and they run at once
+legs=()
 leg() {
-    echo "== $1, asking for $2, over HTTP/$3"
-    timeout 120 "out/linux-x86_64/${PROFILE:-debug}/bin/live" "$1" "$work/root.pem" "$2" "$3" || failed=1
+    local log="$work/leg-${#legs[@]}.log"
+    echo "== $1, asking for $2, over HTTP/$3" >"$log"
+    timeout 120 "out/linux-x86_64/${PROFILE:-debug}/bin/live" "$1" "$work/root.pem" "$2" "$3" >>"$log" &
+    legs+=($!)
 }
 leg "https://localhost:$port" any 2
 leg "https://localhost:$port" 1 1
 leg "https://localhost:$port" 2 2
+leg "https://localhost:$port" 3 3
+leg "https://localhost:$port" any 3
 leg "http://localhost:$((port + 1))" any 1
 leg "http://localhost:$((port + 1))" 2 2
+
+failed=0
+for i in "${!legs[@]}"; do
+    wait "${legs[$i]}" || failed=1
+    cat "$work/leg-$i.log"
+done
 exit $failed

@@ -1,0 +1,198 @@
+# where a response says its origin also speaks http/3 (rfc 7838)
+#
+# an `alt-svc` field lists other places an origin is served from, each with the
+# protocol it speaks there and how long that holds. one matters here: http/3 at
+# the origin's own host. an alternative on another host is passed over, since
+# what a client was told to reach by an address or a route is not a server's to
+# move.
+
+use http.core.field;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+use std.types.view;
+
+# how long an alternative holds that does not say (rfc 7838 section 3.1)
+val DEFAULT_SECONDS: u64 = 86400;
+# the longest any is believed
+val MOST_SECONDS: u64 = 86400;
+
+# ---
+# said:    the response says something of it at all
+# port:    where the origin speaks http/3, zero for nowhere
+# seconds: how long that holds
+pub rec Alternative {
+    said:    bool;
+    port:    u16;
+    seconds: u64;
+}
+
+rec Cursor {
+    text: view.View;
+    at:   usize;
+}
+
+fun more(cursor: *Cursor) bool {
+    ret cursor.at < cursor.text.len;
+}
+
+fun next_is(cursor: *Cursor, byte: u8) bool {
+    ret more(cursor) && cursor.text.data[cursor.at] == byte;
+}
+
+fun skip_spaces(cursor: *Cursor) {
+    for (next_is(cursor, ' ') || next_is(cursor, '\t')) { cursor.at = cursor.at + 1; }
+}
+
+fun take(cursor: *Cursor, byte: u8) bool {
+    if (!next_is(cursor, byte)) { ret false; }
+    cursor.at = cursor.at + 1;
+    ret true;
+}
+
+# up to the next separator, which is left
+fun word(cursor: *Cursor) view.View {
+    val start: usize = cursor.at;
+    for (more(cursor)) {
+        val byte: u8 = cursor.text.data[cursor.at];
+        if (byte == '=' || byte == ';' || byte == ',' || byte == ' ' || byte == '\t') { brk; }
+        cursor.at = cursor.at + 1;
+    }
+    ret view.view(?cursor.text.data[start], cursor.at - start);
+}
+
+# a value with or without its quotes. one with an escape in it is returned as it
+# is written, which is nothing looked for here
+fun value(cursor: *Cursor) view.View {
+    if (!take(cursor, '"')) { ret word(cursor); }
+    val start: usize = cursor.at;
+    for (more(cursor) && !next_is(cursor, '"')) {
+        if (next_is(cursor, '\\')) { cursor.at = cursor.at + 1; }
+        if (more(cursor))          { cursor.at = cursor.at + 1; }
+    }
+    val found: view.View = view.view(?cursor.text.data[start], cursor.at - start);
+    take(cursor, '"');
+    ret found;
+}
+
+fun same(a: view.View, b: view.View) bool {
+    if (a.len != b.len) { ret false; }
+    var i: usize = 0;
+    for (i < a.len) {
+        var left:  u8 = a.data[i];
+        var right: u8 = b.data[i];
+        if (left >= 'A' && left <= 'Z')   { left = left + 32; }
+        if (right >= 'A' && right <= 'Z') { right = right + 32; }
+        if (left != right)                { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# a decimal number of at most `most`, which a larger one counts as
+fun number(text: view.View, most: u64, output: *u64) bool {
+    if (text.len == 0) { ret false; }
+    var total: u64   = 0;
+    var i:     usize = 0;
+    for (i < text.len) {
+        val byte: u8 = text.data[i];
+        if (byte < '0' || byte > '9') { ret false; }
+        total = total * 10 + (byte - '0')::u64;
+        if (total > most) { total = most; }
+        i = i + 1;
+    }
+    @output = total;
+    ret true;
+}
+
+# the port of an authority at `host`, zero for one anywhere else
+fun port_at(authority: view.View, host: view.View) u16 {
+    var colon: usize = authority.len;
+    for (colon != 0 && authority.data[colon - 1] != ':') { colon = colon - 1; }
+    if (colon == 0)                                                      { ret 0; }
+    if (colon != 1 && !same(view.view(authority.data, colon - 1), host)) { ret 0; }
+    var port: u64;
+    if (!number(view.view(?authority.data[colon], authority.len - colon), 65536, ?port)
+        || port > 65535) { ret 0; }
+    ret port::u16;
+}
+
+# read one field value. the first place that serves is the one its server likes
+# best
+fun read(text: view.View, host: view.View, found: *Alternative) {
+    var cursor: Cursor = Cursor{text: text, at: 0};
+    for (more(?cursor)) {
+        skip_spaces(?cursor);
+        if (take(?cursor, ',')) { cnt; }
+        val start:    usize     = cursor.at;
+        val protocol: view.View = word(?cursor);
+        var port:     u16       = 0;
+        if (take(?cursor, '=')) { port = port_at(value(?cursor), host); }
+
+        var seconds: u64 = DEFAULT_SECONDS;
+        skip_spaces(?cursor);
+        for (take(?cursor, ';')) {
+            skip_spaces(?cursor);
+            val name: view.View = word(?cursor);
+            if (take(?cursor, '=')) {
+                val text_of: view.View = value(?cursor);
+                if (same(name, view.view("ma", 2))) { number(text_of, MOST_SECONDS, ?seconds); }
+            }
+            skip_spaces(?cursor);
+        }
+        if (found.port == 0 && port != 0 && same(protocol, view.view("h3", 2))) {
+            found.port    = port;
+            found.seconds = seconds;
+        }
+        # nothing readable is here, and nothing after it can be told apart
+        if (cursor.at == start) { ret; }
+    }
+}
+
+# what a response's fields say of http/3 at `host`. `clear`, or a list without
+# it, says that there is none
+pub fun find(fields: *field.Fields, host: view.View) Alternative {
+    var found: Alternative;
+    var i:     usize = 0;
+    for (i < fields.len) {
+        val item: *field.Field = ?fields.items[i];
+        if (same(item.name, view.view("alt-svc", 7))) {
+            found.said = true;
+            read(item.value, host, ?found);
+        }
+        i = i + 1;
+    }
+    ret found;
+}
+
+#[testing]
+fun found_in(text: str) Alternative {
+    var found: Alternative;
+    read(view.view(text, str_len(text)), view.view("a.test", 6), ?found);
+    ret found;
+}
+
+test read__the_first_place_at_this_host {
+    val plain: Alternative = found_in("h3=\":443\"; ma=60, h2=\":444\"");
+    if (plain.port != 443 || plain.seconds != 60) { ret 1; }
+    val later: Alternative = found_in("h2=\":444\", h3-29=\":445\" , h3=\"A.test:446\";persist=1");
+    if (later.port != 446 || later.seconds != DEFAULT_SECONDS) { ret 2; }
+    val away: Alternative = found_in("h3=\"b.test:443\"; ma=5, h3=\":447\"; persist=1 ; ma=\"7\"");
+    if (away.port != 447 || away.seconds != 7)                                       { ret 3; }
+    if (found_in("h3=\":443\"; ma=99999999999999999999999").seconds != MOST_SECONDS) { ret 4; }
+}
+
+test read__nothing_from_what_is_not_one {
+    if (found_in("clear").port != 0 || found_in("").port != 0)    { ret 1; }
+    if (found_in("h3").port != 0 || found_in("h3=443").port != 0) { ret 2; }
+    if (found_in("h3=\":0\"").port != 0)                          { ret 3; }
+    if (found_in("h3=\":65536\"").port != 0)                      { ret 4; }
+    if (found_in("h3=\":44x\", =, ;;, \"\\").port != 0)           { ret 5; }
+    if (found_in("x=\"a, h3=\\\":443\\\"\"").port != 0)           { ret 6; }
+    if (found_in(", , h3=\":443\"").port != 443)                  { ret 7; }
+}

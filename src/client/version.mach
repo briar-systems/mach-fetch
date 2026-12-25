@@ -8,3 +8,4 @@ pub def Version: u8;
 pub val ANY:    Version = 0;
 pub val HTTP11: Version = 1;
 pub val HTTP2:  Version = 2;
+pub val HTTP3:  Version = 3;

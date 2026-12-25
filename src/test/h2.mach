@@ -2,18 +2,27 @@
 #
 # both ends run on one runtime. the peers speak cleartext to a client that asks
 # for http/2 by name, which is what the client does with it whatever is
-# underneath. what TLS chooses is tested beside the client's other tests.
+# underneath. a few have TLS on them, for what the client makes of a peer's offer
+# and of an http/3 that does not answer.
 
 #[testing]
 use fetch.client;
+#[testing]
+use fetch.client.alternative;
 #[testing]
 use fetch.client.connection;
 #[testing]
 use fetch.client.h2;
 #[testing]
+use fetch.client.h3;
+#[testing]
+use fetch.client.origins;
+#[testing]
 use tls_peer: fetch.client.peer;
 #[testing]
 use fetch.client.version;
+#[testing]
+use fetch.client.wire;
 #[testing]
 use fetch.clock;
 #[testing]
@@ -429,6 +438,48 @@ test tls__an_origin_without_the_one_version_asked_for {
     if (!open_secure() || !begin_with(0, "/", value) || !accept())                                    { ret 1; }
     if (settle(0) != client.FAILED || client.cause(?bench.slots[0].exchange) != client.CAUSE_VERSION) { ret 2; }
     if (!done())                                                                                      { ret 3; }
+}
+
+# the origin says that it speaks http/3 at a port where nothing does. the request
+# goes over TCP after a moment, and the next does not try again
+test quic__silence_gives_way_to_tcp {
+    if (!open_secure()) { ret 1; }
+    var origin: origins.Key;
+    var target: wire.Target;
+    wire.split_url(view.view("https://peer.test/", 18), ?target);
+    origins.key(?origin, target);
+    val known: *origins.Table = ?bench.client.shared.known;
+    val began: time.Instant   = clock.instant();
+    origins.advertise(known, ?origin,
+        alternative.Alternative{said: true, port: 443, seconds: 3600}, began);
+
+    # both wait for the one connection, whichever way it opens
+    if (!begin(0, "/a") || !begin(1, "/b") || !accept() || !asked(0, 2) || connections() != 1) { ret 2; }
+    if (clock.between_ns(began, clock.instant()) < h3.PATIENCE_NS)                             { ret 3; }
+    if (!answer(0, 0, "a") || !answered(0, "a") || !answer(0, 1, "b") || !answered(1, "b"))    { ret 4; }
+    if (origins.speaks_quic(known, target, clock.instant()) != 0)                              { ret 5; }
+    if (!done())                                                                               { ret 6; }
+}
+
+# asked for http/3 alone, a connection waits as long as the request may take
+test quic__asked_for_alone_has_nothing_to_give_way_to {
+    var value: client.Request = client.request(method.GET, view.view(nil, 0));
+    value.version    = version.HTTP3;
+    value.timeout_ns = 600000000;
+    if (!open_secure() || !begin_with(0, "/", value)) { ret 1; }
+    if (settle(0) != client.FAILED
+        || client.cause(?bench.slots[0].exchange) != client.CAUSE_TIMEOUT) { ret 2; }
+    if (!done()) { ret 3; }
+}
+
+test quic__not_without_tls {
+    var value: client.Request = client.request(method.GET, view.view("http://127.0.0.1:9/", 19));
+    value.version = version.HTTP3;
+    if (!open(16) || client.begin(?bench.slots[0].exchange, ?bench.client, value,
+        clock.instant()) == client.INVALID) { ret 1; }
+    if (settle(0) != client.FAILED
+        || client.cause(?bench.slots[0].exchange) != client.CAUSE_VERSION) { ret 2; }
+    if (!done()) { ret 3; }
 }
 
 # one byte of a long body, which repeats with no period a buffer size shares

@@ -3,9 +3,12 @@
 # which version an origin speaks is known only once it has been asked, and it
 # decides how the next connections to it are made: exchanges begun at once wait
 # for one connection where an origin takes many on each, and each open their own
-# where it takes one. what is known is a hint. it is bounded, it expires, and an
-# origin that has changed is only met less well until it is learned again.
+# where it takes one. an origin says itself that it speaks http/3 too, and only
+# trying tells whether a path there lets it through, so both are remembered. what
+# is known is a hint. it is bounded, it expires, and an origin that has changed is
+# only met less well until it is learned again.
 
+use fetch.client.alternative;
 use fetch.client.version;
 use fetch.client.wire;
 use fetch.clock;
@@ -25,6 +28,8 @@ use std.types.view;
 val MAX_KNOWN: usize = 32;
 # how long what was learned is believed
 val KNOWN_NS: u64 = 600000000000;
+# how long http/3 is left alone at an origin where it did not work
+val BROKEN_NS: u64 = 300000000000;
 
 # an origin: where a url's requests go, which is also what a certificate and a
 # kept connection are for
@@ -73,15 +78,25 @@ pub fun host_of(origin: *Key) view.View {
 }
 
 # ---
-# origin:  the origin
-# speaks:  the version it was found to speak, ANY for an entry not in use
-# learned: when
-# used:    the use it was last put to, counted over the table
+# origin:       the origin
+# held:         the entry is in use
+# speaks:       the version it was found to speak, or ANY
+# learned:      when
+# quic:         the port where it says it speaks http/3, zero for none
+# quic_until:   when that ends
+# broken:       http/3 did not work there
+# broken_until: how long it is left alone for that
+# used:         the use it was last put to, counted over the table
 rec Known {
-    origin:  Key;
-    speaks:  version.Version;
-    learned: time.Instant;
-    used:    u64;
+    origin:       Key;
+    held:         bool;
+    speaks:       version.Version;
+    learned:      time.Instant;
+    quic:         u16;
+    quic_until:   time.Instant;
+    broken:       bool;
+    broken_until: time.Instant;
+    used:         u64;
 }
 
 pub rec Table {
@@ -92,9 +107,9 @@ pub rec Table {
 pub fun clear(table: *Table) {
     var i: usize = 0;
     for (i < MAX_KNOWN) {
-        table.entries[i].speaks = version.ANY;
-        table.entries[i].used   = 0;
-        i                       = i + 1;
+        table.entries[i].held = false;
+        table.entries[i].used = 0;
+        i                     = i + 1;
     }
     table.uses = 0;
 }
@@ -103,13 +118,34 @@ fun find(table: *Table, host: view.View, port: u16, secure: bool) *Known {
     var i: usize = 0;
     for (i < MAX_KNOWN) {
         val origin: *Key = ?table.entries[i].origin;
-        if (table.entries[i].speaks != version.ANY && origin.port == port
+        if (table.entries[i].held && origin.port == port
             && origin.secure == secure && same_host(?origin.host[0], origin.host_len, host)) {
             ret ?table.entries[i];
         }
         i = i + 1;
     }
     ret nil;
+}
+
+# an origin's entry, in the place of the one unused longest when it has none
+fun claim(table: *Table, origin: *Key) *Known {
+    var known: *Known = find(table, host_of(origin), origin.port, origin.secure);
+    if (known == nil) {
+        known = ?table.entries[0];
+        var i: usize = 1;
+        for (i < MAX_KNOWN) {
+            if (table.entries[i].used < known.used) { known = ?table.entries[i]; }
+            i = i + 1;
+        }
+        known.origin = @origin;
+        known.held   = true;
+        known.speaks = version.ANY;
+        known.quic   = 0;
+        known.broken = false;
+    }
+    table.uses = table.uses + 1;
+    known.used = table.uses;
+    ret known;
 }
 
 # what an origin speaks, as far as is known
@@ -123,20 +159,35 @@ pub fun speaks(table: *Table, target: wire.Target, now: time.Instant) version.Ve
 
 # note what an origin was found to speak
 pub fun learn(table: *Table, origin: *Key, what: version.Version, now: time.Instant) {
-    var known: *Known = find(table, host_of(origin), origin.port, origin.secure);
-    if (known == nil) {
-        known = ?table.entries[0];
-        var i: usize = 1;
-        for (i < MAX_KNOWN) {
-            if (table.entries[i].used < known.used) { known = ?table.entries[i]; }
-            i = i + 1;
-        }
-        known.origin = @origin;
-    }
-    table.uses    = table.uses + 1;
-    known.used    = table.uses;
+    val known: *Known = claim(table, origin);
     known.speaks  = what;
     known.learned = now;
+    if (what == version.HTTP3) { known.broken = false; }
+}
+
+# the port where an origin speaks http/3, or zero when it does not say so or it
+# did not work there lately
+pub fun speaks_quic(table: *Table, target: wire.Target, now: time.Instant) u16 {
+    val known: *Known = find(table, target.host, target.port, target.secure);
+    if (known == nil || known.quic == 0 || !time.instant_before(now, known.quic_until)
+        || (known.broken && time.instant_before(now, known.broken_until))) { ret 0; }
+    ret known.quic;
+}
+
+# note what an origin says of http/3
+pub fun advertise(table: *Table, origin: *Key, what: alternative.Alternative,
+    now: time.Instant) {
+    if (!what.said) { ret; }
+    val known: *Known = claim(table, origin);
+    known.quic       = what.port;
+    known.quic_until = clock.after(now, what.seconds * 1000000000);
+}
+
+# note that http/3 did not work at an origin
+pub fun break_quic(table: *Table, origin: *Key, now: time.Instant) {
+    val known: *Known = claim(table, origin);
+    known.broken       = true;
+    known.broken_until = clock.after(now, BROKEN_NS);
 }
 
 #[testing]
@@ -165,6 +216,35 @@ test speaks__until_it_is_too_old {
     if (speaks(?table, at("https://a.test/"), clock.after(began, KNOWN_NS)) != version.ANY) { ret 5; }
     learn_at(?table, at("https://a.test/"), version.HTTP11, clock.after(began, KNOWN_NS));
     if (speaks(?table, at("https://a.test/"), clock.after(began, KNOWN_NS + 1)) != version.HTTP11) { ret 6; }
+}
+
+test speaks_quic__while_it_is_said_and_works {
+    var table:  Table;
+    var origin: Key;
+    val target: wire.Target             = at("https://a.test/");
+    val began:  time.Instant            = time.Instant{sec: 100, nsec: 0};
+    val hour:   alternative.Alternative = alternative.Alternative{said: true, port: 444, seconds: 3600};
+    clear(?table);
+    key(?origin, target);
+    advertise(?table, ?origin, hour, began);
+    if (speaks_quic(?table, target, began) != 444)                               { ret 1; }
+    if (speaks_quic(?table, target, clock.after(began, 3600 * 1000000000)) != 0) { ret 2; }
+    if (speaks(?table, target, began) != version.ANY)                            { ret 3; }
+
+    # what it speaks otherwise is learned beside that, and silence takes nothing back
+    learn(?table, ?origin, version.HTTP2, began);
+    advertise(?table, ?origin, alternative.Alternative{}, began);
+    if (speaks_quic(?table, target, began) != 444) { ret 4; }
+
+    break_quic(?table, ?origin, began);
+    advertise(?table, ?origin, hour, began);
+    if (speaks_quic(?table, target, began) != 0)                           { ret 5; }
+    if (speaks_quic(?table, target, clock.after(began, BROKEN_NS)) != 444) { ret 6; }
+    learn(?table, ?origin, version.HTTP3, began);
+    if (speaks_quic(?table, target, began) != 444) { ret 7; }
+
+    advertise(?table, ?origin, alternative.Alternative{said: true}, began);
+    if (speaks_quic(?table, target, began) != 0) { ret 8; }
 }
 
 test learn__forgets_the_origin_unused_longest {
