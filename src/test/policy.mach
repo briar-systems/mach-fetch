@@ -3,6 +3,8 @@
 #[testing]
 use fetch.client;
 #[testing]
+use fetch.client.endpoints;
+#[testing]
 use fetch.client.redirect;
 #[testing]
 use fetch.client.retry;
@@ -252,12 +254,17 @@ test retries__a_lost_connection_when_that_is_safe {
     ret dropped(method.POST, false);
 }
 
+#[testing]
+fun astray(context: ptr, host: view.View, port: u16, output: *endpoints.List) client.Status {
+    @output = endpoints.one(script.nowhere(1));
+    ret client.OK;
+}
+
 test retries__a_connection_refused_whatever_is_asked {
-    var server: script.Server;
-    var asker:  script.Asker;
-    if (!script.listen(?server) || !script.open(?asker) || !script.start(?server)) { ret 1; }
-    script.end(?server);
-    var value: client.Request = script.ask(?asker, method.POST, "http://127.0.0.1:@/a", server.port);
+    var asker: script.Asker;
+    if (!script.open(?asker)) { ret 1; }
+    client.set_addresses(client.client(?asker.loop), client.Addresses{ctx: nil, resolve: astray});
+    var value: client.Request = script.ask(?asker, method.POST, "http://a.test/a", 0);
     value.retries = patient(4);
 
     # one wait after another shows as the exchange WAITING

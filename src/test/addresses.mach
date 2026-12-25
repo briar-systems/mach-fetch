@@ -36,18 +36,18 @@ use std.types.size.usize;
 #[testing]
 use std.types.view;
 
-# the last byte of each address `answer` gives, in order
+# where `answer` says that every host is, in order
 #[testing]
-var lasts: [3]u8;
+var places: [2]ip.Endpoint;
 #[testing]
-var count: usize;
+var count:  usize;
 
 #[testing]
 fun answer(context: ptr, host: view.View, port: u16, output: *endpoints.List) client.Status {
     output.count = 0;
     var i: usize = 0;
     for (i < count) {
-        endpoints.add(output, ip.endpoint(127, 0, 0, lasts[i], port));
+        endpoints.add(output, places[i]);
         i = i + 1;
     }
     ret client.OK;
@@ -76,9 +76,9 @@ test addresses__the_second_when_the_first_refuses {
     if (!open(?server, ?asker)) { ret 1; }
     script.then(?server, "HTTP/1.1 204 No Content\r\n\r\n");
     if (!script.start(?server)) { ret 2; }
-    lasts[0] = 2;
-    lasts[1] = 1;
-    count    = 2;
+    places[0] = script.nowhere(2);
+    places[1] = ip.endpoint(127, 0, 0, 1, server.port);
+    count     = 2;
 
     # it is not waited for once it has refused
     val waited: u64 = took(?server, ?asker);
@@ -92,9 +92,9 @@ test addresses__none_that_answers {
     var asker:  script.Asker;
     if (!open(?server, ?asker) || !script.start(?server)) { ret 1; }
     script.end(?server);
-    lasts[0] = 2;
-    lasts[1] = 3;
-    count    = 2;
+    places[0] = script.nowhere(2);
+    places[1] = script.nowhere(3);
+    count     = 2;
     if (took(?server, ?asker) != 0 || client.cause(?asker.exchange) != client.CAUSE_CONNECT) { ret 2; }
     count = 0;
     if (took(?server, ?asker) != 0 || client.cause(?asker.exchange) != client.CAUSE_ADDRESS) { ret 3; }
@@ -118,9 +118,9 @@ test addresses__the_second_when_the_first_is_silent {
     script.then(?server, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
     script.then(?server, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
     if (!script.start(?server)) { ret 4; }
-    lasts[0] = 2;
-    lasts[1] = 1;
-    count    = 2;
+    places[0] = ip.endpoint(127, 0, 0, 2, server.port);
+    places[1] = ip.endpoint(127, 0, 0, 1, server.port);
+    count     = 2;
 
     # the second gets its turn, and is the first to be tried the next time
     if (took(?server, ?asker) < race.HEAD_START_NS) { ret 5; }
