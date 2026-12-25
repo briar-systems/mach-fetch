@@ -9,11 +9,13 @@
 # only met less well until it is learned again.
 
 use fetch.client.alternative;
+use fetch.client.endpoints;
 use fetch.client.url;
 use fetch.client.version;
 use fetch.clock;
 use std.chrono.time;
 use std.memory;
+use std.net.ip;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -86,6 +88,8 @@ pub fun host_of(origin: *Key) view.View {
 # quic_until:   when that ends
 # broken:       http/3 did not work there
 # broken_until: how long it is left alone for that
+# reached:      an address of it was connected to
+# place:        the last one that was
 # used:         the use it was last put to, counted over the table
 rec Known {
     origin:       Key;
@@ -96,6 +100,8 @@ rec Known {
     quic_until:   time.Instant;
     broken:       bool;
     broken_until: time.Instant;
+    reached:      bool;
+    place:        ip.Endpoint;
     used:         u64;
 }
 
@@ -137,11 +143,12 @@ fun claim(table: *Table, origin: *Key) *Known {
             if (table.entries[i].used < known.used) { known = ?table.entries[i]; }
             i = i + 1;
         }
-        known.origin = @origin;
-        known.held   = true;
-        known.speaks = version.ANY;
-        known.quic   = 0;
-        known.broken = false;
+        known.origin  = @origin;
+        known.held    = true;
+        known.speaks  = version.ANY;
+        known.quic    = 0;
+        known.broken  = false;
+        known.reached = false;
     }
     table.uses = table.uses + 1;
     known.used = table.uses;
@@ -188,6 +195,20 @@ pub fun break_quic(table: *Table, origin: *Key, now: time.Instant) {
     val known: *Known = claim(table, origin);
     known.broken       = true;
     known.broken_until = clock.after(now, BROKEN_NS);
+}
+
+# note the address an origin was reached at
+pub fun remember(table: *Table, origin: *Key, place: ip.Endpoint) {
+    val known: *Known = claim(table, origin);
+    known.reached = true;
+    known.place   = place;
+}
+
+# try the address an origin was last reached at before its others, so that one that
+# does not answer is waited for once
+pub fun favour(table: *Table, origin: *Key, places: *endpoints.List) {
+    val known: *Known = find(table, host_of(origin), origin.port, origin.secure);
+    if (known != nil && known.reached) { endpoints.favour(places, known.place); }
 }
 
 #[testing]

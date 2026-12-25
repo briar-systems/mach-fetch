@@ -54,8 +54,6 @@ pub val MAX_CALLS: usize = 32;
 # the connections all clients of the process may have. a place takes no memory
 # until it is used
 pub val MAX_SESSIONS: usize = 128;
-# how long a peer that may well not be there gets to say anything at all
-pub val PATIENCE_NS: u64 = 300000000;
 
 # how much of a body is on its way at once
 val SEND_WINDOW: usize = 1048576;
@@ -105,9 +103,7 @@ rec Core {
 # line:     its packets
 # local:    where they come from
 # alarm:    the time either of them waits for
-# hurried:  it is given up when its peer has said nothing by `patience`
-# heard:    the peer has said something
-# heard_at: when it last did
+# heard_at: when the peer last said something
 # over:     it carries nothing more
 # spent:    it takes no more calls
 # ending:   `end` was asked for
@@ -123,9 +119,6 @@ pub rec Session {
     line:     datagrams.Datagrams;
     local:    ip.Endpoint;
     alarm:    alarm.Alarm;
-    hurried:  bool;
-    patience: time.Instant;
-    heard:    bool;
     heard_at: time.Instant;
     over:     bool;
     spent:    bool;
@@ -245,19 +238,18 @@ fun open_memory(core: *Core, heap: *A.Allocator) bool {
 
 # begin a connection to `peer`. it opens as `advance` is called
 # ---
-# heap:    where the session comes from, and its pool
-# driver:  submits its steps
-# calls:   the calls it will carry, which stay where they are until `end`
-# name:    the name the peer's certificate has to be for
-# trust:   the anchors it is verified against
-# peer:    where it is
-# hurried: whether to give up soon on a peer that says nothing
-# owner:   what notify is called with
-# notify:  called when something has landed
-# now:     the time
-# ret:     the session, or nil when there is no memory or no socket for one
+# heap:   where the session comes from, and its pool
+# driver: submits its steps
+# calls:  the calls it will carry, which stay where they are until `end`
+# name:   the name the peer's certificate has to be for
+# trust:  the anchors it is verified against
+# peer:   where it is
+# owner:  what notify is called with
+# notify: called when something has landed
+# now:    the time
+# ret:    the session, or nil when there is no memory or no socket for one
 pub fun open(heap: *A.Allocator, driver: *net_async.Driver, calls: *call.List, name: view.View,
-    trust: *cert.TrustStore, peer: ip.Endpoint, hurried: bool, owner: ptr, notify: fun(ptr),
+    trust: *cert.TrustStore, peer: ip.Endpoint, owner: ptr, notify: fun(ptr),
     now: time.Instant) *Session {
     val made: res[*Session, A.Error] = A.allocate[Session](heap, 1);
     if (sel made.err) { ret nil; }
@@ -267,8 +259,6 @@ pub fun open(heap: *A.Allocator, driver: *net_async.Driver, calls: *call.List, n
     session.owner    = owner;
     session.notify   = notify;
     session.state    = OPENING;
-    session.hurried  = hurried;
-    session.patience = clock.after(now, PATIENCE_NS);
     session.heard_at = now;
     alarm.make(?session.alarm, driver.core.runtime, (session)::ptr, landed);
     if (!acquire(?session.core)) {
@@ -344,7 +334,6 @@ fun take_packets(session: *Session, core: *Core, now: time.Instant) {
         val packet: *net_types.Packet = datagrams.packet(?session.line, i);
         if (packet != nil) {
             quic.receive(?core.quic, packet, session.local, now);
-            session.heard    = true;
             session.heard_at = now;
         }
         i = i + 1;
@@ -390,9 +379,7 @@ pub fun advance(session: *Session, now: time.Instant) {
 fun advance_opening(session: *Session, core: *Core, now: time.Instant) {
     val state: quic.State = quic.state(?core.quic);
     if (state == quic.OPENING) {
-        val given_up: bool = session.hurried && !session.heard
-            && !time.instant_before(now, session.patience);
-        if (given_up || session.line.lost) { lose_opening(session, cause.CONNECT); }
+        if (session.line.lost) { lose_opening(session, cause.CONNECT); }
         ret;
     }
     if (state == quic.ENDED) {
@@ -416,16 +403,10 @@ fun lose_opening(session: *Session, why: cause.Cause) {
     session.lost  = why;
 }
 
-# set the alarm for whatever comes first
+# set the alarm for what the connection does next by itself
 fun keep_time(session: *Session, core: *Core) {
-    var at:     time.Instant = session.patience;
-    var wanted: bool         = session.state == OPENING && session.hurried && !session.heard;
-    var timer:  time.Instant;
-    if (quic.deadline(?core.quic, ?timer) && (!wanted || time.instant_before(timer, at))) {
-        at     = timer;
-        wanted = true;
-    }
-    if (wanted) { alarm.set(?session.alarm, at); }
+    var at: time.Instant;
+    if (quic.deadline(?core.quic, ?at)) { alarm.set(?session.alarm, at); }
 }
 
 fun advance_calls(session: *Session, core: *Core, now: time.Instant) {

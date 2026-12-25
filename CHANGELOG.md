@@ -5,7 +5,8 @@
 ### Added
 
 - HTTP/2. An `https` origin that offers it is spoken to over it, and exchanges that run at once share a connection up to the peer's limit. A caller does nothing differently. `Response.version` says which version carried a response, `Request.version` asks for one only, and `CAUSE_VERSION` is an origin that does not speak it. #17
-- HTTP/3, over mach-quic. The client learns from a response's `alt-svc` that an origin speaks it, and tries it for the next connection there. Where QUIC gets no answer the connection opens over TCP after a moment, and what was learned either way is remembered for a bounded time. `Request.version` asks for it by name. #18
+- HTTP/3, over mach-quic. The client learns from a response's `alt-svc` that an origin speaks it, and tries it for the next connection there. Where QUIC is slow to answer TCP is tried beside it, and what was learned either way is remembered for a bounded time. `Request.version` asks for it by name. #18
+- Every address of a host is tried, each a moment after the one before or as soon as that has failed, and the first to connect is used (RFC 8305). A host was reached at one address only, and never over IPv6 when it had both kinds. #21
 - Redirects are followed when a request asks for it, up to a limit. `Request.redirects` is the policy, `fetch.client.redirect.up_to` makes one, `Response.url` says which url answered, and `CAUSE_REDIRECT` is a redirect that was not followed. #19
 - A request is sent again when its origin cannot be reached, loses the connection or is too busy, when it asks for it. `Request.retries` is the policy and `fetch.client.retry.up_to` makes one. The wait doubles, keeps to `retry-after`, and shows as the stage `WAITING`. #19
 - `fetch.client.url` splits urls and resolves references.
@@ -16,6 +17,7 @@
 ### Changed
 
 - **Breaking:** `client.MAX_CONNECTIONS` is gone. A client opens as many connections as its exchanges need, and keeps up to `MAX_KEPT` of them.
+- **Breaking:** `client.ResolveFun` gives a list of endpoints, `fetch.client.endpoints.List`, as `names.resolve_host` does.
 - **Breaking:** `fetch.client.wire.split_url` and `Target` are `fetch.client.url.split` and `Target`, and `wire` takes a request as one `Message`.
 - A connection that ends before any of a response fails with `CAUSE_READ`, where it was `CAUSE_PROTOCOL`.
 - An exchange past its deadline fails with `CAUSE_TIMEOUT` at once, where it waited for its cancelled read to land.

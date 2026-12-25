@@ -1,0 +1,129 @@
+# a host with several addresses, of which only some answer
+#
+# every address is one of the loopback's, and has the port the server has at the
+# first of them.
+
+#[testing]
+use fetch.client;
+#[testing]
+use fetch.client.endpoints;
+#[testing]
+use fetch.client.race;
+#[testing]
+use fetch.clock;
+#[testing]
+use fetch.test.script;
+#[testing]
+use http.core.method;
+#[testing]
+use std.chrono.time;
+#[testing]
+use io_error: std.io.error;
+#[testing]
+use std.net.ip;
+#[testing]
+use std.net.tcp;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.true;
+#[testing]
+use std.types.result.res;
+#[testing]
+use std.types.size.usize;
+#[testing]
+use std.types.view;
+
+# the last byte of each address `answer` gives, in order
+#[testing]
+var lasts: [3]u8;
+#[testing]
+var count: usize;
+
+#[testing]
+fun answer(context: ptr, host: view.View, port: u16, output: *endpoints.List) client.Status {
+    output.count = 0;
+    var i: usize = 0;
+    for (i < count) {
+        endpoints.add(output, ip.endpoint(127, 0, 0, lasts[i], port));
+        i = i + 1;
+    }
+    ret client.OK;
+}
+
+#[testing]
+fun open(server: *script.Server, asker: *script.Asker) bool {
+    if (!script.listen(server) || !script.open(asker)) { ret 0::bool; }
+    client.client(?asker.loop).shared.addresses = client.Addresses{ctx: nil, resolve: answer};
+    ret true;
+}
+
+# asks once, and tells how long the answer took or 0 for none
+#[testing]
+fun took(server: *script.Server, asker: *script.Asker) u64 {
+    client.finish(?asker.exchange);
+    val value: client.Request = script.ask(asker, method.GET, "http://a.test:@/", server.port);
+    val began: time.Instant   = clock.instant();
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK) { ret 0; }
+    ret clock.between_ns(began, clock.instant()) + 1;
+}
+
+test addresses__the_second_when_the_first_refuses {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!open(?server, ?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 204 No Content\r\n\r\n");
+    if (!script.start(?server)) { ret 2; }
+    lasts[0] = 2;
+    lasts[1] = 1;
+    count    = 2;
+
+    # it is not waited for once it has refused
+    val waited: u64 = took(?server, ?asker);
+    if (waited == 0 || waited >= race.HEAD_START_NS) { ret 3; }
+    script.end(?server);
+    if (!script.close(?asker)) { ret 4; }
+}
+
+test addresses__none_that_answers {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!open(?server, ?asker) || !script.start(?server)) { ret 1; }
+    script.end(?server);
+    lasts[0] = 2;
+    lasts[1] = 3;
+    count    = 2;
+    if (took(?server, ?asker) != 0 || client.cause(?asker.exchange) != client.CAUSE_CONNECT) { ret 2; }
+    count = 0;
+    if (took(?server, ?asker) != 0 || client.cause(?asker.exchange) != client.CAUSE_ADDRESS) { ret 3; }
+    if (!script.close(?asker))                                                               { ret 4; }
+}
+
+# a listener whose queue is full leaves whoever asks next without a word, on linux
+test addresses__the_second_when_the_first_is_silent {
+    $if ($mach.build.sys != $mach.sys.linux) { ret 77; }
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!open(?server, ?asker)) { ret 1; }
+    val listening: res[tcp.Listener, io_error.Error] = tcp.listen(ip.endpoint(127, 0, 0, 2, server.port), 1);
+    if (sel listening.err) { ret 2; }
+    var i: usize = 0;
+    for (i < 2) {
+        val connected: res[tcp.Stream, io_error.Error] = tcp.connect(ip.endpoint(127, 0, 0, 2, server.port));
+        if (sel connected.err) { ret 3; }
+        i = i + 1;
+    }
+    script.then(?server, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+    script.then(?server, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+    if (!script.start(?server)) { ret 4; }
+    lasts[0] = 2;
+    lasts[1] = 1;
+    count    = 2;
+
+    # the second gets its turn, and is the first to be tried the next time
+    if (took(?server, ?asker) < race.HEAD_START_NS) { ret 5; }
+    val again: u64 = took(?server, ?asker);
+    if (again == 0 || again >= race.HEAD_START_NS) { ret 6; }
+    script.end(?server);
+    if (!script.close(?asker)) { ret 7; }
+}

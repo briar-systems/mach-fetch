@@ -9,6 +9,8 @@
 
 # the process entry the library's tests start from, left out of the library itself
 #[testing]
+use fetch.test.addresses;
+#[testing]
 use fetch.test.h2;
 #[testing]
 use fetch.test.policy;
