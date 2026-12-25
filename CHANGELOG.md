@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A response's header fields are held to every limit `make_exchange` was given, and carry those limits. Only the count was used, so a longer field got through, and a caller that checked the fields against its own limits refused every response. A field too many is a limit reached, where it was an invalid response. #26
+- The default `user-agent` is `mach-fetch`, which was cut to `mach-`.
+
 ## [0.4.0] - 2026-12-25
 
 ### Changed
