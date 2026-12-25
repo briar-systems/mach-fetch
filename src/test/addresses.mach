@@ -10,6 +10,8 @@ use fetch.client.endpoints;
 #[testing]
 use fetch.client.race;
 #[testing]
+use fetch.client.redirect;
+#[testing]
 use fetch.clock;
 #[testing]
 use fetch.test.script;
@@ -126,4 +128,21 @@ test addresses__the_second_when_the_first_is_silent {
     if (again == 0 || again >= race.HEAD_START_NS) { ret 6; }
     script.end(?server);
     if (!script.close(?asker)) { ret 7; }
+}
+
+test addresses__one_that_a_url_has_in_brackets {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen_at(?server, ip.endpoint_v6(ip.ipv6_loopback(), 0, 0))) { ret 77; }
+    if (!script.open(?asker))                                                 { ret 1; }
+    script.then(?server, "HTTP/1.1 302 Found\r\nlocation: b\r\ncontent-length: 0\r\n\r\n");
+    script.then(?server, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi");
+    if (!script.start(?server)) { ret 2; }
+    var value: client.Request = script.ask(?asker, method.GET, "http://[::1]:@/a", server.port);
+    value.redirects = redirect.up_to(1);
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || !script.answered(?asker, 200, "hi", "http://[::1]:@/b", server.port)
+        || !script.heard(?server, 1, "host: [::1]:")) { ret 3; }
+    script.end(?server);
+    if (!script.close(?asker)) { ret 4; }
 }

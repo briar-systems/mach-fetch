@@ -67,8 +67,13 @@ pub rec Server {
 
 #[testing]
 pub fun listen(server: *Server) bool {
+    ret listen_at(server, ip.endpoint(127, 0, 0, 1, 0));
+}
+
+#[testing]
+pub fun listen_at(server: *Server, place: ip.Endpoint) bool {
     @server = Server{};
-    val listening: res[tcp.Listener, io_error.Error] = tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
+    val listening: res[tcp.Listener, io_error.Error] = tcp.listen(place, 4);
     if (sel listening.err) { ret false; }
     server.listener = listening.ok;
     val bound: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?server.listener);
