@@ -78,7 +78,7 @@ var generation:    credentials.Generation;
 #[testing]
 var store:         credentials.Store;
 #[testing]
-var alpn:          [1]config.ProtocolName;
+var alpn:          [2]config.ProtocolName;
 #[testing]
 var versions:      [1]u16;
 #[testing]
@@ -105,8 +105,11 @@ pub fun trust() *cert.TrustStore {
 }
 
 # serves the leaf over a socket the test accepted, once per test process
+# ---
+# speaks: the protocols it takes, http/2 before http/1.1
 #[testing]
-pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.Stream) bool {
+pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.Stream,
+    speaks: origination.Offer) bool {
     var i: usize = 0;
     for (i < 48) {
         key_bytes[i] = LEAF_KEY[i];
@@ -123,7 +126,15 @@ pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.S
     if (credentials.initialize(?generation, ?identity, 1, 0, nil, false) != contracts.OK
         || credentials.initialize_store(?store, ?generation) != contracts.OK) { ret false; }
 
-    alpn[0]                     = config.ProtocolName{data: "http/1.1", len: 8};
+    var taken: usize = 0;
+    if (speaks.h2) {
+        alpn[taken] = config.ProtocolName{data: "h2", len: 2};
+        taken       = taken + 1;
+    }
+    if (speaks.http11) {
+        alpn[taken] = config.ProtocolName{data: "http/1.1", len: 8};
+        taken       = taken + 1;
+    }
     versions[0]                 = tls13.VERSION;
     suites[0]                   = tls13.CHACHA20_POLY1305_SHA256;
     groups[0]                   = tls13.X25519;
@@ -132,7 +143,7 @@ pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.S
     time_source                 = clock.system();
     configuration               = config.no_server_config();
     configuration.alpn          = ?alpn[0];
-    configuration.alpn_len      = 1;
+    configuration.alpn_len      = taken;
     configuration.credentials   = ?store;
     configuration.versions      = ?versions[0];
     configuration.version_len   = 1;
@@ -147,4 +158,10 @@ pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.S
     configuration.limits        = config.production_limits();
     configuration.replay_policy = session.REPLAY_PERMISSIVE;
     ret origination.serve(output, driver, socket, ?engine, ?configuration);
+}
+
+# gives back what a handshake that failed still holds, once its stream is gone
+#[testing]
+pub fun stop() {
+    server.destroy(?engine);
 }

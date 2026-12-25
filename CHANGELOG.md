@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- HTTP/2. An `https` origin that offers it is spoken to over it, and exchanges that run at once share a connection up to the peer's limit. A caller does nothing differently. `Response.version` says which version carried a response, `Request.version` asks for one only, and `CAUSE_VERSION` is an origin that does not speak it. #17
+- A request that the peer says it did not process is sent again on another connection, whatever its method.
+- A request body may be longer than the request buffer, and is sent from where the caller has it.
+- `test/live` runs the client against a hedge.
+
+### Changed
+
+- **Breaking:** `client.MAX_CONNECTIONS` is gone. A client opens as many connections as its exchanges need, and keeps up to `MAX_KEPT` of them.
+- An exchange past its deadline fails with `CAUSE_TIMEOUT` at once, where it waited for its cancelled read to land.
+- http `^0.32.2` and std `^11.11.0` are required.
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed

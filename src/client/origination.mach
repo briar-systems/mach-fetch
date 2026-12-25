@@ -46,13 +46,11 @@ use std.types.bool.true;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
-use std.types.string.str;
 use std.types.view;
 use tls_buffer: tls.buffer;
 use tls_client: tls.client;
 use tls_clock:  tls.clock;
 use tls_config: tls.config;
-use tls_engine: tls.engine;
 use tls_error:  tls.error;
 use tls_record: tls.record;
 #[testing]
@@ -80,12 +78,34 @@ pub val PEER_PARAMETER_BYTES:   usize = 2048;
 pub val MAX_CHAIN_BYTES:        usize = 32768;
 pub val MAX_SERVER_NAME:        usize = 253;
 val     SIGNATURE_SCHEMES:      usize = 5;
-# shared by every client in the process
-pub val MAX_SESSIONS: usize = 16;
+# shared by every client in the process. a slot takes no memory until it is used
+pub val MAX_SESSIONS: usize = 128;
 pub val NO_SESSION:   usize = MAX_SESSIONS;
 
+# a session reads and writes at once, each in its own lane, and a lane runs one
+# operation at a time. the handshake and the half close run in the write lane
+pub def Lane: u8;
+pub val READING: Lane  = 0;
+pub val WRITING: Lane  = 1;
+val     LANES:   usize = 2;
+
+# the protocols a session offers its peer, of which the peer selects one
+# ---
+# h2:     http/2, which is offered first
+# http11: http/1.1
+pub rec Offer {
+    h2:     bool;
+    http11: bool;
+}
+
+pub def Selected: u8;
+# the peer named none, which leaves it at http/1.1
+pub val SELECTED_NONE:   Selected = 0;
+pub val SELECTED_HTTP11: Selected = 1;
+pub val SELECTED_H2:     Selected = 2;
+
 # the owner is told each time the engine settles one of its socket operations,
-# so an exchange is stepped on the completion rather than at its next deadline
+# so a connection is driven by the completion rather than at its next deadline
 pub def NotifyFun: fun(ptr);
 
 pub def Status: u8;
@@ -101,6 +121,19 @@ pub val READ:      Kind = 2;
 pub val WRITE:     Kind = 3;
 pub val SHUTDOWN:  Kind = 4;
 
+# one operation, and what the last one came to
+# ---
+# current: what runs in the lane, or NONE
+# token:   names it to mach-tls
+# bytes:   how many bytes the last one moved
+# failure: how it failed, or tls_error.OK
+rec Operation {
+    current: Kind;
+    token:   tls_transport.Token;
+    bytes:   usize;
+    failure: tls_error.Error;
+}
+
 # the half that is erased to `ptr` for mach-tls's transport descriptor. it
 # holds no secret, which is what makes the erasure legal.
 rec Channel {
@@ -112,10 +145,7 @@ rec Channel {
     index:            usize;
     generation:       u32;
     token_generation: u32;
-    current:          Kind;
-    token:            tls_transport.Token;
-    settled_bytes:    usize;
-    failure_value:    tls_error.Error;
+    lanes:            [LANES]Operation;
     established:      bool;
     live:             bool;
 }
@@ -142,14 +172,13 @@ rec Session {
     suites:          [3]tls13.CipherSuite;
     groups:          [2]tls13.NamedGroup;
     signatures:      [tls_config.MAX_SIGNATURE_SCHEMES]tls13.SignatureScheme;
-    alpn:            [1]tls_config.ProtocolName;
-    alpn_storage:    [8]u8;
+    alpn:            [2]tls_config.ProtocolName;
     server_name:     [MAX_SERVER_NAME]u8;
     server_name_len: usize;
     root:            cancel.Scope;
-    operation_scope: cancel.Scope;
+    lane_scopes:     [LANES]cancel.Scope;
     root_live:       bool;
-    operation_live:  bool;
+    lane_live:       [LANES]bool;
     engine_started:  bool;
     stream_started:  bool;
     memory_live:     bool;
@@ -167,6 +196,11 @@ pub fun no_handle() Handle {
     ret Handle{index: NO_SESSION, generation: 0};
 }
 
+fun idle_operation() Operation {
+    ret Operation{current: NONE, token: tls_transport.Token{index: 0, generation: 0},
+        bytes: 0, failure: tls_error.OK};
+}
+
 fun reset_channel(value: *Channel, index: usize) {
     value.driver           = nil;
     value.socket           = nil;
@@ -174,35 +208,26 @@ fun reset_channel(value: *Channel, index: usize) {
     value.notify           = (0::usize)::NotifyFun;
     value.index            = index;
     value.token_generation = 0;
-    value.current          = NONE;
-    value.token            = tls_transport.Token{index: 0, generation: 0};
-    value.settled_bytes    = 0;
-    value.failure_value    = tls_error.OK;
+    value.lanes[READING]   = idle_operation();
+    value.lanes[WRITING]   = idle_operation();
     value.established      = false;
     value.live             = false;
 }
 
 fun clear_session(index: usize) {
-    sessions[index].root_live      = false;
-    sessions[index].operation_live = false;
-    sessions[index].engine_started = false;
-    sessions[index].stream_started = false;
-    sessions[index].memory_live    = false;
-    sessions[index].account_open   = false;
+    sessions[index].root_live          = false;
+    sessions[index].lane_live[READING] = false;
+    sessions[index].lane_live[WRITING] = false;
+    sessions[index].engine_started     = false;
+    sessions[index].stream_started     = false;
+    sessions[index].memory_live        = false;
+    sessions[index].account_open       = false;
 }
 
 fun prepare_locked() {
     if (prepared) { ret; }
     page.make(?heap);
-    var i: usize = 0;
-    for (i < MAX_SESSIONS) {
-        channels[i].generation = 0;
-        reset_channel(?channels[i], i);
-        clear_session(i);
-        i = i + 1;
-    }
-    live_count = 0;
-    prepared   = true;
+    prepared = true;
 }
 
 # a slot the table was never prepared for is zeroed, so it is not live
@@ -380,19 +405,20 @@ fun limits() tls_config.Limits {
     ret value;
 }
 
-fun offer_http11(index: usize) {
-    val name: str   = "http/1.1";
-    var i:    usize = 0;
-    for (i < 8) {
-        sessions[index].alpn_storage[i] = name[i];
-        i                               = i + 1;
+fun offer_protocols(index: usize, offer: Offer) usize {
+    var count: usize = 0;
+    if (offer.h2) {
+        sessions[index].alpn[count] = tls_config.ProtocolName{data: "h2", len: 2};
+        count                       = count + 1;
     }
-    sessions[index].alpn[0] = tls_config.ProtocolName{
-        data: ?sessions[index].alpn_storage[0], len: 8
-    };
+    if (offer.http11) {
+        sessions[index].alpn[count] = tls_config.ProtocolName{data: "http/1.1", len: 8};
+        count                       = count + 1;
+    }
+    ret count;
 }
 
-fun configure(index: usize, trust: *cert.TrustStore) {
+fun configure(index: usize, trust: *cert.TrustStore, offer: Offer) {
     sessions[index].versions[0]   = tls13.VERSION;
     sessions[index].suites[0]     = tls13.AES_128_GCM_SHA256;
     sessions[index].suites[1]     = tls13.AES_256_GCM_SHA384;
@@ -406,12 +432,11 @@ fun configure(index: usize, trust: *cert.TrustStore) {
     sessions[index].signatures[4] = tls13.RSA_PSS_RSAE_SHA384;
     sessions[index].entropy       = system_entropy.make();
     sessions[index].clock         = tls_clock.system();
-    offer_http11(index);
     var value: tls_config.ClientConfig;
     value.server_name = contracts.Bytes{data: ?sessions[index].server_name[0],
         len: sessions[index].server_name_len};
     value.alpn                    = ?sessions[index].alpn[0];
-    value.alpn_len                = 1;
+    value.alpn_len                = offer_protocols(index, offer);
     value.trust                   = trust;
     value.versions                = ?sessions[index].versions[0];
     value.version_len             = 1;
@@ -430,21 +455,25 @@ fun configure(index: usize, trust: *cert.TrustStore) {
     sessions[index].configuration = value;
 }
 
-fun next_token(value: *Channel) tls_transport.Token {
+fun next_token(value: *Channel, lane: Lane) tls_transport.Token {
     var generation: u32 = value.token_generation + 1;
     if (generation == 0) { generation = 1; }
     value.token_generation = generation;
-    ret tls_transport.Token{index: 1, generation: generation};
+    ret tls_transport.Token{index: lane::u32 + 1, generation: generation};
 }
 
-fun renew_operation_scope(index: usize) bool {
-    if (sessions[index].operation_live) {
-        cancel.dnit(?sessions[index].operation_scope);
-        sessions[index].operation_live = false;
-    }
-    if (!operation_ok(cancel.make_child(?sessions[index].operation_scope,
+fun drop_scope(index: usize, lane: Lane) bool {
+    if (!sessions[index].lane_live[lane])                               { ret true; }
+    if (!operation_ok(cancel.dnit(?sessions[index].lane_scopes[lane]))) { ret false; }
+    sessions[index].lane_live[lane] = false;
+    ret true;
+}
+
+fun renew_scope(index: usize, lane: Lane) bool {
+    drop_scope(index, lane);
+    if (!operation_ok(cancel.make_child(?sessions[index].lane_scopes[lane],
         ?sessions[index].root, opt[time.Instant].none{}))) { ret false; }
-    sessions[index].operation_live = true;
+    sessions[index].lane_live[lane] = true;
     ret true;
 }
 
@@ -457,35 +486,45 @@ pub fun established(handle: Handle) bool {
     ret value != nil && value.established;
 }
 
-# no live channel means the tls layer was never reached or was already
-# released, so there is no tls failure to report. surfacing INTERNAL_ERROR here
-# invents a failure the tls stack never raised; the caller reads the transport
-# stage for where the exchange actually stopped
-pub fun failure(handle: Handle) tls_error.Error {
+# how the last operation of a lane failed. no live channel means the tls layer
+# was never reached or was already released, so there is no tls failure to
+# report. surfacing INTERNAL_ERROR here invents a failure the tls stack never
+# raised
+pub fun failure(handle: Handle, lane: Lane) tls_error.Error {
     val value: *Channel = entry(handle);
     if (value == nil) { ret tls_error.OK; }
-    ret value.failure_value;
+    ret value.lanes[lane].failure;
 }
 
-pub fun transferred(handle: Handle) usize {
+# how many bytes the last operation of a lane moved
+pub fun transferred(handle: Handle, lane: Lane) usize {
     val value: *Channel = entry(handle);
     if (value == nil) { ret 0; }
-    ret value.settled_bytes;
+    ret value.lanes[lane].bytes;
 }
 
-pub fun negotiated(handle: Handle) tls_engine.Snapshot {
+# the protocol the peer selected of those offered
+pub fun selected(handle: Handle) Selected {
     val value: *Channel = entry(handle);
-    if (value == nil || !sessions[handle.index].stream_started) {
-        ret tls_engine.empty_snapshot();
+    if (value == nil || !value.established) { ret SELECTED_NONE; }
+    val name: contracts.Bytes = tls_stream.negotiated(?sessions[handle.index].stream).selected_alpn;
+    val text: view.View       = view.view(name.data, name.len);
+    if (view.view_eq_str(text, "h2"))       { ret SELECTED_H2; }
+    if (view.view_eq_str(text, "http/1.1")) { ret SELECTED_HTTP11; }
+    ret SELECTED_NONE;
+}
+
+# cancels whatever runs in either lane
+pub fun cancel_operations(handle: Handle) {
+    val value: *Channel = entry(handle);
+    if (value == nil) { ret; }
+    var lane: Lane = READING;
+    for (lane <= WRITING) {
+        if (value.lanes[lane].current != NONE && sessions[handle.index].lane_live[lane]) {
+            transition_ok(cancel.cancel(?sessions[handle.index].lane_scopes[lane]));
+        }
+        lane = lane + 1;
     }
-    ret tls_stream.negotiated(?sessions[handle.index].stream);
-}
-
-pub fun cancel_operation(handle: Handle) bool {
-    val value: *Channel = entry(handle);
-    if (value == nil || value.current == NONE
-        || !sessions[handle.index].operation_live) { ret false; }
-    ret transition_ok(cancel.cancel(?sessions[handle.index].operation_scope));
 }
 
 # releases the engine and every scope it borrowed. the socket belongs to the
@@ -494,10 +533,9 @@ pub fun release(handle: Handle) bool {
     val value: *Channel = entry(handle);
     if (value == nil) { ret false; }
     val index: usize = handle.index;
-    if (value.current != NONE) {
-        val settled: Status = poll(handle);
-        if (settled == PENDING || settled == INVALID) { ret false; }
-    }
+    poll(handle, READING);
+    poll(handle, WRITING);
+    if (operating(handle, READING) || operating(handle, WRITING)) { ret false; }
     if (sessions[index].stream_started) {
         if (!tls_stream.destroy(?sessions[index].stream)) { ret false; }
         sessions[index].stream_started = false;
@@ -506,10 +544,7 @@ pub fun release(handle: Handle) bool {
         if (!tls_client.destroy(?sessions[index].engine)) { ret false; }
         sessions[index].engine_started = false;
     }
-    if (sessions[index].operation_live) {
-        if (!operation_ok(cancel.dnit(?sessions[index].operation_scope))) { ret false; }
-        sessions[index].operation_live = false;
-    }
+    if (!drop_scope(index, READING) || !drop_scope(index, WRITING)) { ret false; }
     if (sessions[index].root_live) {
         if (!operation_ok(cancel.dnit(?sessions[index].root))) { ret false; }
         sessions[index].root_live = false;
@@ -524,9 +559,10 @@ pub fun release(handle: Handle) bool {
 
 # begins one TLS connection over a socket the caller has already connected.
 # `trust` is the anchor set the peer is verified against; without one
-# there is nothing to verify against and the connection is refused.
+# there is nothing to verify against and the connection is refused. the
+# handshake runs in the write lane.
 pub fun begin(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
-    server_name: view.View, trust: *cert.TrustStore, owner: ptr,
+    server_name: view.View, trust: *cert.TrustStore, offer: Offer, owner: ptr,
     notify: NotifyFun) Status {
     if (output == nil || driver == nil || socket == nil || trust == nil
         || trust.len == 0 || server_name.data == nil || server_name.len == 0
@@ -549,7 +585,7 @@ pub fun begin(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
         i                              = i + 1;
     }
     sessions[index].server_name_len = server_name.len;
-    configure(index, trust);
+    configure(index, trust, offer);
     if (!open_memory(index, (index::u64 << 32) | handle.generation::u64)) {
         release(handle);
         ret FAILED;
@@ -569,22 +605,21 @@ pub fun begin(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
         ret FAILED;
     }
     sessions[index].root_live = true;
-    if (!renew_operation_scope(index)) {
+    if (!renew_scope(index, WRITING)) {
         release(handle);
         ret FAILED;
     }
-    sessions[index].lower = descriptor(index);
-    value.token           = next_token(value);
+    sessions[index].lower      = descriptor(index);
+    value.lanes[WRITING].token = next_token(value, WRITING);
     if (!tls_stream.connect(?sessions[index].stream,
         ?sessions[index].engine, lease(index), secret_lease(index),
-        ?sessions[index].lower, ?sessions[index].operation_scope,
-        value.token, index)) {
-        value.failure_value = tls_error.INTERNAL_ERROR;
+        ?sessions[index].lower, ?sessions[index].lane_scopes[WRITING],
+        value.lanes[WRITING].token, index)) {
         release(handle);
         ret FAILED;
     }
     sessions[index].stream_started = true;
-    value.current                  = HANDSHAKE;
+    value.lanes[WRITING].current   = HANDSHAKE;
     @output                        = handle;
     ret PENDING;
 }
@@ -600,25 +635,25 @@ fun settle(context: ptr, index: usize, completion: io_runtime.Completion) {
     if (value.notify::usize != 0) { value.notify(value.owner); }
 }
 
-# resolves the operation in flight, if it has finished
-pub fun poll(handle: Handle) Status {
+# resolves the operation a lane runs, if it has finished
+pub fun poll(handle: Handle, lane: Lane) Status {
     val value: *Channel = entry(handle);
-    if (value == nil)          { ret INVALID; }
-    if (value.current == NONE) { ret OK; }
+    if (value == nil) { ret INVALID; }
+    val operation: *Operation = ?value.lanes[lane];
+    if (operation.current == NONE) { ret OK; }
     val index: usize = handle.index;
     resume_woken(index);
-    val lanes: tls_stream.Snapshot = tls_stream.snapshot(?sessions[index].stream);
-    # the handshake, writes and the half close all run on the write lane
+    val lanes:    tls_stream.Snapshot    = tls_stream.snapshot(?sessions[index].stream);
     var snapshot: tls_transport.Snapshot = lanes.write;
-    if (value.current == READ)                              { snapshot = lanes.read; }
+    if (lane == READING)                                    { snapshot = lanes.read; }
     if (snapshot.state != tls_transport.OPERATION_TERMINAL) { ret PENDING; }
-    val kind: Kind = value.current;
-    if (!tls_stream.destroy_operation(?sessions[index].stream, value.token)) {
+    val kind: Kind = operation.current;
+    if (!tls_stream.destroy_operation(?sessions[index].stream, operation.token)) {
         ret PENDING;
     }
-    value.current       = NONE;
-    value.settled_bytes = snapshot.application_bytes;
-    value.failure_value = snapshot.terminal_error;
+    operation.current = NONE;
+    operation.bytes   = snapshot.application_bytes;
+    operation.failure = snapshot.terminal_error;
     if (snapshot.terminal_error != tls_error.OK) { ret FAILED; }
     if (kind == HANDSHAKE)                       { value.established = true; }
     ret OK;
@@ -626,33 +661,32 @@ pub fun poll(handle: Handle) Status {
 
 fun start(handle: Handle, kind: Kind, buffer: *u8, length: usize) Status {
     val value: *Channel = entry(handle);
-    if (value == nil || value.current != NONE)  { ret INVALID; }
-    if (kind != SHUTDOWN && !value.established) { ret INVALID; }
+    var lane:  Lane     = WRITING;
+    if (kind == READ)                       { lane = READING; }
+    if (value == nil || !value.established) { ret INVALID; }
+    val operation: *Operation = ?value.lanes[lane];
+    if (operation.current != NONE) { ret INVALID; }
     val index: usize = handle.index;
-    if (!renew_operation_scope(index)) { ret FAILED; }
-    val token:   tls_transport.Token = next_token(value);
-    var started: bool                = false;
-    value.token = token;
+    operation.bytes   = 0;
+    operation.failure = tls_error.INTERNAL_ERROR;
+    if (!renew_scope(index, lane)) { ret FAILED; }
+    operation.token = next_token(value, lane);
+    var started: bool = false;
     if (kind == READ) {
-        started = tls_stream.read(?sessions[index].stream,
-            ?sessions[index].operation_scope, token, buffer, length,
-            index);
+        started = tls_stream.read(?sessions[index].stream, ?sessions[index].lane_scopes[lane],
+            operation.token, buffer, length, index);
     }
     or (kind == WRITE) {
-        started = tls_stream.write(?sessions[index].stream,
-            ?sessions[index].operation_scope, token, buffer, length,
-            index);
+        started = tls_stream.write(?sessions[index].stream, ?sessions[index].lane_scopes[lane],
+            operation.token, buffer, length, index);
     }
     or {
         started = tls_stream.half_close(?sessions[index].stream,
-            ?sessions[index].operation_scope, token, index);
+            ?sessions[index].lane_scopes[lane], operation.token, index);
     }
-    if (!started) {
-        value.failure_value = tls_error.INTERNAL_ERROR;
-        ret FAILED;
-    }
-    value.current       = kind;
-    value.settled_bytes = 0;
+    if (!started) { ret FAILED; }
+    operation.current = kind;
+    operation.failure = tls_error.OK;
     ret PENDING;
 }
 
@@ -673,9 +707,9 @@ pub fun peer_closed(handle: Handle) bool {
     ret value.peer_closed || value.state == tls_stream.CLOSED;
 }
 
-pub fun operating(handle: Handle) bool {
+pub fun operating(handle: Handle, lane: Lane) bool {
     val value: *Channel = entry(handle);
-    ret value != nil && value.current != NONE;
+    ret value != nil && value.lanes[lane].current != NONE;
 }
 
 # takes the server's side of a connection, for a test that needs a peer over
@@ -698,14 +732,15 @@ pub fun serve(output: *Handle, driver: *net_async.Driver, socket: *tcp.Stream,
     if (!open_memory(index, (index::u64 << 32) | handle.generation::u64)
         || !tls_server.init(engine, configuration, lease(index), extra, 0)
         || !operation_ok(cancel.make_root(?sessions[index].root, opt[time.Instant].none{}))) { ret false; }
-    sessions[index].root_live = true;
-    sessions[index].lower     = descriptor(index);
-    value.token               = next_token(value);
-    if (!renew_operation_scope(index)
+    sessions[index].root_live  = true;
+    sessions[index].lower      = descriptor(index);
+    value.lanes[WRITING].token = next_token(value, WRITING);
+    if (!renew_scope(index, WRITING)
         || !tls_stream.serve(?sessions[index].stream, engine, lease(index), secret_lease(index),
-        ?sessions[index].lower, ?sessions[index].operation_scope, value.token, index)) { ret false; }
+        ?sessions[index].lower, ?sessions[index].lane_scopes[WRITING],
+        value.lanes[WRITING].token, index)) { ret false; }
     sessions[index].stream_started = true;
-    value.current                  = HANDSHAKE;
+    value.lanes[WRITING].current   = HANDSHAKE;
     @output                        = handle;
     ret true;
 }
@@ -745,7 +780,7 @@ test acquire__bounded_reusable_stale_safe {
 }
 
 test configure__signature_schemes {
-    configure(0, nil);
+    configure(0, nil, Offer{h2: true, http11: true});
     val value: tls_config.ClientConfig = sessions[0].configuration;
     if (value.signatures != ?sessions[0].signatures[0]
         || value.signature_len != SIGNATURE_SCHEMES

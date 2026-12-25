@@ -1,0 +1,292 @@
+# one request on its way, and its response as it arrives
+#
+# a call is what an exchange hands to a connection. it holds what is asked, where
+# the answer goes and how far both have come, and it knows nothing of what
+# carries it, so the request and the response are the same over every version of
+# http. a lane carries a call: it sends the request, reports the head with
+# `answer`, places body bytes behind the ones held and reports them with
+# `arrived`, and ends the call with `complete` or `fail`.
+#
+# a lane reads for a call only while the call is READING. a whole response stays
+# there until its end. a streamed one is HELD whenever there is something for the
+# caller to take, and the caller's next ask makes it READING again.
+
+use fetch.client.cause;
+use fetch.client.version;
+use fetch.client.wire;
+use http.core.field;
+use http.core.method;
+use std.chrono.time;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.view;
+use tls_error: tls.error;
+
+pub def State: u8;
+# no request
+pub val IDLE: State = 0;
+# no connection has taken it yet
+pub val WAITING: State = 1;
+# some of the request is still to be sent
+pub val WRITING: State = 2;
+# the request has left, and the response is awaited
+pub val READING: State = 3;
+# a streamed response has something for its caller, or waits to be asked for more
+pub val HELD: State = 4;
+# the response has arrived to its end
+pub val COMPLETE: State = 5;
+pub val BROKEN:   State = 6;
+
+# no stream carries it
+pub val NO_STREAM: u64 = 0xffffffffffffffff;
+
+# ---
+# method:        the request's method
+# target:        where it goes
+# headers:       the caller's fields
+# header_count:  how many
+# body:          the content, empty for none
+# user_agent:    the client's own
+# encoded:       the request as http/1.1 writes it, which every request is
+#                checked by, whatever carries it
+# encoded_len:   how many bytes that is
+# encoded_body:  how many of them are body. the rest of it goes from `body`
+# buffer:        where the body goes, behind the bytes held at its front
+# capacity:      how many bytes it holds
+# items:         storage for the response's fields
+# item_capacity: how many it holds
+# limits:        the limits those are held to
+# max_body:      the most body bytes accepted
+# streamed:      the response is handed over from its head on
+# reader:        the response being read, its fields' text and the count held
+# parsed:        the response so far
+# body_bytes:    how many body bytes have arrived in all
+# state:         how far it has come
+# cause:         why it is BROKEN
+# sent:          how much of the request a lane has sent, in the lane's terms
+# stream:        the stream that carries it, where a connection has several
+# generation:    that stream's
+# answered:      part of a response has arrived, so the caller may have seen it
+# unprocessed:   the peer said it did nothing with the request
+# ended:         the peer has sent all of the response, and what is not here
+#                waits in the lane
+# lent:          the body held is the caller's until it asks for more
+# version:       the version it is carried over, or ANY before it is
+# alert:         how TLS failed, when that is why it is BROKEN
+# bound:         a connection has it, and may touch it and its buffers
+# stirred:       something happened to it that its owner has not been told of
+# began_at:      when its connection took it
+# progressed_at: when it last moved, or began to wait on the peer again
+# next:          its neighbours among the calls of its connection
+# prev:          see `next`
+pub rec Call {
+    method:       method.Kind;
+    target:       wire.Target;
+    headers:      *field.Field;
+    header_count: usize;
+    body:         view.View;
+    user_agent:   view.View;
+    encoded:      *u8;
+    encoded_len:  usize;
+    encoded_body: usize;
+
+    buffer:        *u8;
+    capacity:      usize;
+    items:         *field.Field;
+    item_capacity: usize;
+    limits:        field.Limits;
+    max_body:      u64;
+    streamed:      bool;
+    reader:        wire.Reader;
+    parsed:        wire.Parsed;
+    body_bytes:    u64;
+
+    state:         State;
+    cause:         cause.Cause;
+    sent:          usize;
+    stream:        u64;
+    generation:    u64;
+    answered:      bool;
+    unprocessed:   bool;
+    ended:         bool;
+    lent:          bool;
+    version:       version.Version;
+    alert:         tls_error.Error;
+    bound:         bool;
+    stirred:       bool;
+    began_at:      time.Instant;
+    progressed_at: time.Instant;
+    next:          *Call;
+    prev:          *Call;
+}
+
+# forget the last request and its response. the storage and limits stay, and no
+# connection has the call
+pub fun clear(call: *Call) {
+    call.state = IDLE;
+    call.lent  = false;
+    call.bound = false;
+    call.next  = nil;
+    call.prev  = nil;
+    rewind(call);
+}
+
+# ready the call to be sent from its start, on this connection or another
+pub fun rewind(call: *Call) {
+    call.cause           = cause.NONE;
+    call.body_bytes      = 0;
+    call.sent            = 0;
+    call.stream          = NO_STREAM;
+    call.generation      = 0;
+    call.answered        = false;
+    call.unprocessed     = false;
+    call.ended           = false;
+    call.version         = version.ANY;
+    call.alert           = tls_error.OK;
+    call.stirred         = false;
+    call.parsed.status   = 0;
+    call.parsed.fields   = nil;
+    call.parsed.body     = view.view(nil, 0);
+    call.parsed.reusable = false;
+    wire.drop_body(?call.reader);
+}
+
+# whether it is on its way: accepted, and not at an end
+pub fun in_flight(call: *Call) bool {
+    ret call.state != IDLE && call.state != COMPLETE && call.state != BROKEN;
+}
+
+# whether the final response's head has arrived
+pub fun headed(call: *Call) bool {
+    ret call.parsed.fields != nil;
+}
+
+# whether the response may be read: at its end, or for a streamed one from its
+# head on, however its body fares
+pub fun ready(call: *Call) bool {
+    ret call.state == COMPLETE || (call.streamed && headed(call));
+}
+
+# the room behind the body held
+pub fun room(call: *Call) usize {
+    ret call.capacity - call.reader.held;
+}
+
+# the room for body bytes a stream carries, which the request's own limit bounds
+# too. none is left when the response is larger than it may be
+pub fun allowance(call: *Call) usize {
+    val left: u64 = call.max_body - call.body_bytes;
+    if (left < room(call)::u64) { ret left::usize; }
+    ret room(call);
+}
+
+# where the next body bytes go
+pub fun space(call: *Call) *u8 {
+    ret ?call.buffer[call.reader.held];
+}
+
+# end the call at the end of its response
+pub fun complete(call: *Call) {
+    call.state   = COMPLETE;
+    call.stirred = true;
+}
+
+# end the call. the first cause stands
+pub fun fail(call: *Call, why: cause.Cause) {
+    if (call.state == BROKEN) { ret; }
+    call.cause   = why;
+    call.state   = BROKEN;
+    call.stirred = true;
+}
+
+# hand a streamed response over once there is something for its caller: the head,
+# and then each next piece of the body
+# ---
+# call:    the call, READING
+# was_new: the head has only just arrived
+pub fun hold(call: *Call, was_new: bool) {
+    if (call.state == READING && call.streamed && headed(call)
+        && (was_new || call.reader.held != 0)) {
+        call.state   = HELD;
+        call.stirred = true;
+    }
+}
+
+# take a response's head from the fields a stream decoded, which are copied so
+# that they outlive the stream
+# ---
+# call:   the call
+# status: the final status
+# fields: the fields behind the status
+# count:  how many
+# ret:    cause.NONE, or why the head is refused
+pub fun answer(call: *Call, status: u16, fields: *field.Field, count: usize) cause.Cause {
+    call.answered = true;
+    if (!wire.adopt_head(?call.reader, call.items, call.item_capacity, call.limits,
+        status, fields, count, ?call.parsed)) { ret cause.TOO_LARGE; }
+    ret cause.NONE;
+}
+
+# take `count` body bytes that were placed at `space`, no more than `allowance`
+pub fun arrived(call: *Call, count: usize) {
+    call.reader.held = call.reader.held + count;
+    call.body_bytes  = call.body_bytes + count::u64;
+    call.parsed.body = view.view(call.buffer, call.reader.held);
+}
+
+# give back the piece the caller held, which leaves the whole buffer free
+pub fun reclaim(call: *Call) {
+    if (!call.lent) { ret; }
+    wire.drop_body(?call.reader);
+    call.parsed.body = view.view(nil, 0);
+    call.lent        = false;
+}
+
+# note that the call moved
+pub fun progress(call: *Call, now: time.Instant) {
+    call.progressed_at = now;
+}
+
+# the calls of one connection, in the order it took them on. http/2 numbers its
+# streams in that order, and has to send them so
+pub rec List {
+    first: *Call;
+    last:  *Call;
+    count: usize;
+}
+
+pub fun empty() List {
+    ret List{first: nil, last: nil, count: 0};
+}
+
+# take on a call that waits for a connection, which has it from here on
+# ---
+# list:    the connection's calls
+# call:    the call, on no other's
+# through: the version it is carried over, or ANY while that is not known
+# now:     the time
+pub fun bind(list: *List, call: *Call, through: version.Version, now: time.Instant) {
+    call.next = nil;
+    call.prev = list.last;
+    if (list.last != nil) { list.last.next = call; }
+    or                    { list.first = call; }
+    list.last     = call;
+    list.count    = list.count + 1;
+    call.bound    = true;
+    call.version  = through;
+    call.began_at = now;
+}
+
+# let a call go. nothing of it is touched from here on
+pub fun release(list: *List, call: *Call) {
+    if (call.prev != nil) { call.prev.next = call.next; }
+    or                    { list.first = call.next; }
+    if (call.next != nil) { call.next.prev = call.prev; }
+    or                    { list.last = call.prev; }
+    call.next  = nil;
+    call.prev  = nil;
+    call.bound = false;
+    list.count = list.count - 1;
+}

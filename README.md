@@ -1,7 +1,7 @@
 # mach-fetch
 
-An HTTP/1.1 client for [Mach](https://machlang.org), over TCP and over TLS for
-an `https` URL.
+An HTTP/1.1 and HTTP/2 client for [Mach](https://machlang.org), over TCP and
+over TLS for an `https` URL.
 
 mach-http writes every request and parses every response, mach-tls runs the
 handshake and verifies the peer, and std resolves names and moves the bytes.
@@ -52,8 +52,10 @@ client.finish(?exchange);
 ```
 
 - **The response buffer is a window.** A body of any size passes through it.
-  Nothing is read from the socket while the caller holds a piece or has yet to
-  ask for the next, so a slow caller slows the peer and memory stays bounded.
+  No more than a window of it is taken in while the caller holds a piece or has
+  yet to ask for the next, so a slow caller slows the peer and memory stays
+  bounded. Over HTTP/2 that holds for each response by itself, and a slow reader
+  of one does not hold back the others on its connection.
   `max_response_bytes` limits the body, and a stream has no limit unless it is
   set.
 - **Silence ends a stream, length does not.** `idle_timeout_ns` is how long the
@@ -64,9 +66,9 @@ client.finish(?exchange);
 - **An end is not a failure.** `END` means the body arrived whole. A body cut
   short gives what arrived first and then `FAILED`. Over TLS, a body framed by
   the close ends only with the peer's own close, so a dropped socket is a cut.
-- **Giving up.** `finish` ends a stream at any point. Its connection is kept
-  for the next request only when the message was read to its end, and is closed
-  otherwise.
+- **Giving up.** `finish` ends a stream at any point. Over HTTP/1.1 the
+  connection is kept for the next request only when the message was read to its
+  end. Over HTTP/2 the stream alone is given up.
 
 `body` is the form that never waits, beside `begin`, `poll` and `turn`. `poll`
 reports `OK` once the head has arrived, and `body` reports `PENDING` when it has
@@ -116,30 +118,39 @@ steps that never wait, for a thread with other work.
 - **Trust.** An `https` request is verified against the anchors the loop was
   opened with, for the host the URL names. Without anchors it is refused,
   never sent unverified.
+- **Versions.** An `https` origin is offered HTTP/2 beside HTTP/1.1 and chooses.
+  The caller does the same either way, and `Response.version` says which it was.
+  `Request.version` asks for one version only, which fails with `CAUSE_VERSION`
+  where the origin does not speak it. An `http` origin is spoken to over
+  HTTP/1.1, or over HTTP/2 when the request asks for it by name.
 - **Requests.** The client writes `host`, `content-length` and, unless the
   request carries one, `user-agent`. A request that supplies a field framing
-  depends on, a body on a `GET` or `HEAD`, or more than the request buffer
-  holds is refused with `CAUSE_REQUEST`. `secret_header` puts a secret-typed
+  depends on, a body on a `GET` or `HEAD`, or a head longer than the
+  request buffer is refused with `CAUSE_REQUEST`. A body is sent from where the
+  caller has it, so it may be longer than the buffer. `secret_header` puts a secret-typed
   credential into a header, and is the one place a secret is declassified.
 - **Responses.** Framing is mach-http's: `content-length`, chunked, decoded
   in place, or the peer closing. Interim `1xx` responses are passed over. A
   size limit and a timeout fail with their own causes. A whole response and a
   streamed one are read the same way, and differ in who empties the buffer: a
   whole body stays in it, so it has to fit.
-- **Connections.** A connection is kept after a response that delimits
-  itself and reused by the next exchange to the same host, port and scheme.
-  A kept connection the peer closed is found out by the exchange that reuses
-  it, which reconnects once when its request is safe to send twice and nothing
-  of a response has arrived.
-
+- **Connections.** The client owns its connections, and an exchange borrows a
+  place on one to the same host, port and scheme. Over HTTP/2 the exchanges that
+  run at once share a connection, up to what the peer allows, and exchanges begun
+  while the first is still being opened wait for it. Over HTTP/1.1 each has its
+  own, kept after a response that delimits itself.
+- **Sending again.** A request goes out a second time, on another connection,
+  when the peer has said it did not process it, or when a kept connection turns
+  out closed before anything of a response arrived and the request is safe to
+  send twice. It is tried a few times at most, and within its timeout.
 - **Routes.** `route` sends one host's requests to a fixed endpoint. They are
   still verified for the URL's host, or go in cleartext to a front end that
   terminates TLS for it.
 - **Failures.** `cause` tells what went wrong: `CAUSE_ADDRESS`, `CAUSE_CONNECT`,
   `CAUSE_TRUST` without anchors, `CAUSE_UNTRUSTED` for a peer that does not
   verify, `CAUSE_HANDSHAKE` for any other failure of TLS, `CAUSE_PROTOCOL` for
-  a malformed response, `CAUSE_TOO_LARGE` for one past a limit and
-  `CAUSE_TIMEOUT`.
+  a malformed response, `CAUSE_TOO_LARGE` for one past a limit,
+  `CAUSE_VERSION` and `CAUSE_TIMEOUT`.
 - **Memory.** A loop and its exchanges stay where they were made while in use,
   and the anchors stay unchanged while the loop is open. What a request points
   at, its headers included, lives until the exchange completes. A response
@@ -149,7 +160,14 @@ steps that never wait, for a thread with other work.
   says they have. Finish every exchange, then call `close_loop` until it stops
   answering `PENDING`.
 
-HTTP/2 and HTTP/3 are not spoken yet.
+HTTP/3 is not spoken yet.
+
+
+## Testing
+
+`mach test . --all` runs the client against peers in the test.
+`HEDGE_BINARY=<path> test/live/run.sh` runs it against a
+[hedge](https://github.com/briar-systems/hedge), over each version.
 
 
 ## Using fetch

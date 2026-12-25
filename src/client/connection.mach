@@ -1,0 +1,401 @@
+# one connection to an origin, from its first lookup to its close
+#
+# a connection opens by itself: it resolves the origin, connects, puts TLS on
+# and learns which version the peer speaks. calls join it at any point. one that
+# joins while it opens waits, and when it is open as many are sent as it takes.
+# the rest are let go, still waiting, for whoever sent them to find another.
+#
+# what a call goes through is the lane's: `h1` carries one at a time, `h2` many.
+# a call is let go once it has ended and nothing can touch its buffers any more.
+# one given up part way may be held a little longer, until what is under way for
+# it has landed.
+#
+# nothing here waits, and nothing here is on a clock. the connection moves when
+# one of its steps lands or a call asks it to, and whoever has the calls decides
+# how long they are worth waiting for.
+
+use fetch.client.call;
+use fetch.client.cause;
+use fetch.client.h1;
+use fetch.client.h2;
+use fetch.client.origination;
+use fetch.client.origins;
+use fetch.client.pipe;
+use fetch.client.version;
+use fetch.clock;
+use pki.cert;
+use A: std.allocator;
+use std.chrono.time;
+use std.io.wake;
+use net_async: std.net.async;
+use std.net.ip;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.view;
+
+pub def Status: u8;
+pub val OK:      Status = 1;
+pub val PENDING: Status = 2;
+pub val FAILED:  Status = 3;
+
+# resolution is a step, not a call, so an asynchronous resolver reports PENDING
+# until its own completion arrives without changing anything above it
+pub def ResolveFun: fun(ptr, view.View, u16, *ip.Endpoint) Status;
+
+pub rec Addresses {
+    ctx:     ptr;
+    resolve: ResolveFun;
+}
+
+pub def State: u8;
+pub val RESOLVING:   State = 1;
+pub val CONNECTING:  State = 2;
+pub val HANDSHAKING: State = 3;
+pub val OPEN:        State = 4;
+# it takes no calls, and lets go of the ones it has as they are safe to
+pub val CLOSING: State = 5;
+# nothing of it is under way, and it may be freed
+pub val CLOSED: State = 6;
+
+# what a connection is made of, which its client shares among them all. each
+# outlives every connection
+# ---
+# heap:      where connections and their sessions come from
+# driver:    submits their steps
+# plane:     woken when something happens to a call
+# addresses: answers the names no route covers
+# trust:     the anchors a peer is verified against
+# known:     what the origins speak
+pub rec Shared {
+    heap:      A.Allocator;
+    driver:    *net_async.Driver;
+    plane:     wake.Waker;
+    addresses: Addresses;
+    trust:     *cert.TrustStore;
+    known:     origins.Table;
+}
+
+# where a connection goes
+# ---
+# origin:   the origin, which names the peer whatever address it is reached at
+# secured:  TLS goes on it
+# routed:   `endpoint` is where the origin is, and its name is not looked up
+# endpoint: where it is
+# asked:    the version it is for, or version.ANY
+pub rec Plan {
+    origin:   origins.Key;
+    secured:  bool;
+    routed:   bool;
+    endpoint: ip.Endpoint;
+    asked:    version.Version;
+}
+
+# ---
+# next:    the next of its client's
+# shared:  what it is made of
+# plan:    where it goes
+# state:   how far it has come
+# line:    its bytes
+# speaks:  the version it carries, once it is open
+# session: its http/2 session, when it carries that
+# calls:   the calls it has
+# served:  how many it has carried to their end
+# rested:  when it was last left without a call
+pub rec Connection {
+    next:    *Connection;
+    shared:  *Shared;
+    plan:    Plan;
+    state:   State;
+    line:    pipe.Pipe;
+    speaks:  version.Version;
+    session: *h2.Session;
+    calls:   call.List;
+    served:  usize;
+    rested:  time.Instant;
+}
+
+# begin a connection, which opens as `advance` is called
+# ---
+# shared: what it is made of
+# plan:   where it goes
+# now:    the time
+# ret:    the connection, or nil when there is no memory for one
+pub fun open(shared: *Shared, plan: *Plan, now: time.Instant) *Connection {
+    val made: res[*Connection, A.Error] = A.allocate[Connection](?shared.heap, 1);
+    if (sel made.err) { ret nil; }
+    val connection: *Connection = made.ok;
+    connection.next    = nil;
+    connection.shared  = shared;
+    connection.plan    = @plan;
+    connection.state   = RESOLVING;
+    connection.speaks  = version.ANY;
+    connection.session = nil;
+    connection.calls   = call.empty();
+    connection.served  = 0;
+    connection.rested  = now;
+    pipe.make(?connection.line, shared.driver, (connection)::ptr, landed);
+    ret connection;
+}
+
+# free a CLOSED connection
+pub fun free(connection: *Connection) {
+    A.deallocate[Connection](?connection.shared.heap, connection, 1);
+}
+
+pub fun opening(connection: *Connection) bool {
+    ret connection.state == RESOLVING || connection.state == CONNECTING
+        || connection.state == HANDSHAKING;
+}
+
+# whether it is open, without a call and good for another
+pub fun resting(connection: *Connection) bool {
+    ret connection.state == OPEN && connection.calls.count == 0;
+}
+
+# take a call on, if the connection has a place for one
+# ---
+# connection: the connection. one that is opening has a place for any number,
+#             and lets go of the ones it cannot carry once it is open
+# value:      the call, waiting for a connection
+# now:        the time
+# ret:        false when it has none
+pub fun join(connection: *Connection, value: *call.Call, now: time.Instant) bool {
+    if (opening(connection)) {
+        call.bind(?connection.calls, value, version.ANY, now);
+        ret true;
+    }
+    if (connection.state != OPEN) { ret false; }
+    ret seat(connection, value, now);
+}
+
+# send a call over the open connection
+fun seat(connection: *Connection, value: *call.Call, now: time.Instant) bool {
+    if (connection.speaks == version.HTTP2) {
+        if (!h2.start(connection.session, value)) { ret false; }
+        call.bind(?connection.calls, value, version.HTTP2, now);
+        ret true;
+    }
+    if (connection.calls.count != 0) { ret false; }
+    call.bind(?connection.calls, value, version.HTTP11, now);
+    h1.start(?connection.line, value);
+    ret true;
+}
+
+# go on reading for a call whose caller has asked for more
+pub fun pull(connection: *Connection, value: *call.Call, now: time.Instant) {
+    if (connection.state != OPEN)           { ret; }
+    if (connection.speaks == version.HTTP2) { h2.pull(connection.session, value); }
+    or (value.state == call.HELD)           { h1.pull(?connection.line, value); }
+    advance(connection, now);
+}
+
+# give a call up. it may still be bound after this, until nothing under way can
+# touch its buffers
+pub fun leave(connection: *Connection, value: *call.Call, now: time.Instant) {
+    if (connection.state == CLOSING) { ret; }
+    if (connection.state != OPEN) {
+        call.release(?connection.calls, value);
+        if (connection.calls.count == 0) { close(connection, now); }
+        ret;
+    }
+    if (connection.speaks == version.HTTP2) {
+        # a peer that has been silent since the call began is no peer to send
+        # the next one to
+        if (time.instant_before(connection.session.heard_at, value.began_at)) {
+            connection.session.spent = true;
+        }
+        h2.drop(connection.session, value);
+        call.release(?connection.calls, value);
+        connection.rested = now;
+        advance(connection, now);
+        ret;
+    }
+    close(connection, now);
+}
+
+# close the connection. what is under way is cancelled and lands first
+pub fun close(connection: *Connection, now: time.Instant) {
+    if (connection.state == CLOSING || connection.state == CLOSED) { ret; }
+    connection.state = CLOSING;
+    pipe.close(?connection.line);
+    finish_close(connection, now);
+}
+
+fun finish_close(connection: *Connection, now: time.Instant) {
+    if (connection.session != nil) {
+        if (!h2.end(connection.session, ?connection.shared.heap, now)) { ret; }
+        connection.session = nil;
+    }
+    if (!pipe.quiet(?connection.line)) { ret; }
+    for (connection.calls.first != nil) { let_go(connection, connection.calls.first); }
+    if (!pipe.closed(?connection.line)) { ret; }
+    connection.state = CLOSED;
+    wake.wake(?connection.shared.plane);
+}
+
+# release a call and tell its owner, who may have been waiting for that alone
+fun let_go(connection: *Connection, value: *call.Call) {
+    value.stirred = false;
+    call.release(?connection.calls, value);
+    wake.wake(?connection.shared.plane);
+}
+
+# a step of the pipe may have landed
+fun landed(owner: ptr) {
+    val connection: *Connection = owner::*Connection;
+    wake.wake(?connection.shared.plane);
+    advance(connection, clock.instant());
+}
+
+# move the connection on by everything that has landed. never waits
+pub fun advance(connection: *Connection, now: time.Instant) {
+    if (opening(connection)) { advance_opening(connection, now); }
+    if (connection.state == OPEN) {
+        if (connection.speaks == version.HTTP2) { h2.advance(connection.session, now); }
+        or (connection.calls.first != nil)      { h1.advance(?connection.line, connection.calls.first, now); }
+        sweep(connection, now);
+    }
+    if (connection.state == CLOSING) { finish_close(connection, now); }
+}
+
+# let go of the calls that have ended, and close the connection when it is good
+# for no more
+fun sweep(connection: *Connection, now: time.Instant) {
+    var value:    *call.Call = connection.calls.first;
+    var reusable: bool       = true;
+    for (value != nil) {
+        val next: *call.Call = value.next;
+        if (value.stirred) {
+            value.stirred = false;
+            wake.wake(?connection.shared.plane);
+        }
+        # what is under way over http/1.1 is in the call's own buffers
+        val held: bool = connection.speaks != version.HTTP2 && !pipe.quiet(?connection.line);
+        if (!call.in_flight(value) && held) { reusable = false; }
+        or (!call.in_flight(value)) {
+            if (value.state == call.COMPLETE) { connection.served = connection.served + 1; }
+            if (connection.speaks != version.HTTP2) {
+                reusable = value.state == call.COMPLETE && value.parsed.reusable;
+            }
+            connection.rested = now;
+            let_go(connection, value);
+        }
+        value = next;
+    }
+    if (connection.speaks == version.HTTP2) {
+        reusable = h2.usable(connection.session) || connection.calls.count != 0;
+    }
+    if (!reusable) { close(connection, now); }
+}
+
+fun advance_opening(connection: *Connection, now: time.Instant) {
+    val shared: *Shared = connection.shared;
+    if (connection.state == RESOLVING) {
+        var status: Status = OK;
+        if (!connection.plan.routed) {
+            status = shared.addresses.resolve(shared.addresses.ctx,
+                origins.host_of(?connection.plan.origin), connection.plan.origin.port,
+                ?connection.plan.endpoint);
+        }
+        if (status == PENDING) { ret; }
+        if (status != OK) {
+            fail_opening(connection, cause.ADDRESS, now);
+            ret;
+        }
+        if (!pipe.connect(?connection.line, connection.plan.endpoint)) {
+            fail_opening(connection, cause.CONNECT, now);
+            ret;
+        }
+        connection.state = CONNECTING;
+        progress_all(connection, now);
+    }
+
+    var step: pipe.Outcome;
+    if (connection.state == CONNECTING && pipe.take(?connection.line, pipe.CONNECT, ?step)) {
+        progress_all(connection, now);
+        if (step.lost != cause.NONE) {
+            fail_opening(connection, step.lost, now);
+            ret;
+        }
+        if (!connection.plan.secured) {
+            # nothing says which version a cleartext peer speaks, so it is http/1.1
+            # unless whoever asks already knows (rfc 9113 section 3.3)
+            var speaks: version.Version = version.HTTP11;
+            if (connection.plan.asked == version.HTTP2) { speaks = version.HTTP2; }
+            opened(connection, speaks, now);
+            ret;
+        }
+        # the certificate is verified for the name the url gives, whatever address
+        # a route sent us to
+        val why: cause.Cause = pipe.secure(?connection.line,
+            origins.host_of(?connection.plan.origin), shared.trust,
+            origination.Offer{h2: connection.plan.asked != version.HTTP11,
+            http11: connection.plan.asked != version.HTTP2});
+        if (why != cause.NONE) {
+            fail_opening(connection, why, now);
+            ret;
+        }
+        connection.state = HANDSHAKING;
+    }
+
+    if (connection.state == HANDSHAKING && pipe.take(?connection.line, pipe.HANDSHAKE, ?step)) {
+        progress_all(connection, now);
+        if (step.lost != cause.NONE) {
+            fail_opening(connection, step.lost, now);
+            ret;
+        }
+        val selected: origination.Selected = pipe.selected(?connection.line);
+        if (selected == origination.SELECTED_H2)    { opened(connection, version.HTTP2, now); }
+        or (connection.plan.asked == version.HTTP2) { fail_opening(connection, cause.VERSION, now); }
+        or                                          { opened(connection, version.HTTP11, now); }
+    }
+}
+
+# the calls waiting on the connection see it move
+fun progress_all(connection: *Connection, now: time.Instant) {
+    var value: *call.Call = connection.calls.first;
+    for (value != nil) {
+        call.progress(value, now);
+        value = value.next;
+    }
+}
+
+# the calls waited for this connection, and share its end
+fun fail_opening(connection: *Connection, why: cause.Cause, now: time.Instant) {
+    var value: *call.Call = connection.calls.first;
+    for (value != nil) {
+        value.alert = connection.line.alert;
+        call.fail(value, why);
+        value = value.next;
+    }
+    close(connection, now);
+}
+
+# the connection speaks a version, and carries as many of the calls that waited
+# for it as that takes
+fun opened(connection: *Connection, speaks: version.Version, now: time.Instant) {
+    connection.speaks = speaks;
+    if (connection.plan.asked == version.ANY) {
+        origins.learn(?connection.shared.known, ?connection.plan.origin, speaks, now);
+    }
+    if (speaks == version.HTTP2) {
+        connection.session = h2.open(?connection.shared.heap, ?connection.line,
+            ?connection.calls, now);
+        if (connection.session == nil) {
+            fail_opening(connection, cause.CAPACITY, now);
+            ret;
+        }
+    }
+
+    connection.state = OPEN;
+    var waiting: call.List = connection.calls;
+    connection.calls = call.empty();
+    for (waiting.first != nil) {
+        val value: *call.Call = waiting.first;
+        call.release(?waiting, value);
+        if (!seat(connection, value, now)) { wake.wake(?connection.shared.plane); }
+    }
+}

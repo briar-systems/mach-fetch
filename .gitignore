@@ -3,3 +3,5 @@ out/
 *~
 .mach-txn-lock
 /dep/
+/test/*/dep/
+/test/*/out/

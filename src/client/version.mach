@@ -1,0 +1,10 @@
+# the versions of http
+#
+# a request may ask for one, a connection speaks one, an origin is known to speak
+# one, and a response says which it came over. ANY stands for no choice where one
+# is asked and for not knowing where one is told.
+
+pub def Version: u8;
+pub val ANY:    Version = 0;
+pub val HTTP11: Version = 1;
+pub val HTTP2:  Version = 2;

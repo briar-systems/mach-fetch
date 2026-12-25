@@ -1,0 +1,173 @@
+# a call over http/1.1, which has its connection to itself
+#
+# the request is written from the call's encoded form and the response read
+# straight into its buffer, so a call given up part way takes its connection with
+# it, and its buffers are its caller's again only once the pipe is quiet.
+
+use fetch.client.call;
+use fetch.client.cause;
+use fetch.client.pipe;
+use fetch.client.wire;
+#[testing]
+use http.core.field;
+#[testing]
+use http.core.method;
+use std.chrono.time;
+#[testing]
+use std.memory;
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+#[testing]
+use std.types.view;
+
+# begin to send `value`, which nothing has been sent of
+pub fun start(line: *pipe.Pipe, value: *call.Call) {
+    if (!wire.begin(?value.reader, value.method, value.items, value.item_capacity,
+        value.limits, value.max_body)) {
+        call.fail(value, cause.REQUEST);
+        ret;
+    }
+    write_rest(line, value);
+}
+
+# how many bytes the request is in all
+fun length(value: *call.Call) usize {
+    ret value.encoded_len + value.body.len - value.encoded_body;
+}
+
+# the encoded bytes go first, and then what they left of the body
+fun write_rest(line: *pipe.Pipe, value: *call.Call) {
+    value.state = call.WRITING;
+    var from: *u8   = ?value.encoded[value.sent];
+    var size: usize = value.encoded_len - value.sent;
+    if (value.sent >= value.encoded_len) {
+        from = ?value.body.data[value.encoded_body + value.sent - value.encoded_len];
+        size = length(value) - value.sent;
+    }
+    if (!pipe.write(line, from, size)) {
+        call.fail(value, cause.WRITE);
+    }
+}
+
+# read what comes next of the response, for a call that may take it
+pub fun pull(line: *pipe.Pipe, value: *call.Call) {
+    value.state = call.READING;
+    if (!pipe.read(line, call.space(value), call.room(value))) { call.fail(value, cause.READ); }
+}
+
+# take what has landed, until the call waits on the peer, on its caller or for
+# nothing
+# ---
+# line:  the call's connection
+# value: the call, started
+# now:   the time
+pub fun advance(line: *pipe.Pipe, value: *call.Call, now: time.Instant) {
+    var landed: pipe.Outcome;
+    for {
+        if (value.state == call.WRITING && pipe.take(line, pipe.WRITE, ?landed)) {
+            call.progress(value, now);
+            written(line, value, landed);
+            cnt;
+        }
+        if (value.state == call.READING && pipe.take(line, pipe.READ, ?landed)) {
+            call.progress(value, now);
+            read(line, value, landed);
+            cnt;
+        }
+        ret;
+    }
+}
+
+# what left before a write failed has left, so a request that is out in full is
+# answered whatever became of its last write
+fun written(line: *pipe.Pipe, value: *call.Call, landed: pipe.Outcome) {
+    value.sent = value.sent + landed.bytes;
+    if (value.sent == length(value)) {
+        pull(line, value);
+        ret;
+    }
+    if (landed.lost != cause.NONE || landed.bytes == 0) {
+        call.fail(value, cause.WRITE);
+        ret;
+    }
+    write_rest(line, value);
+}
+
+# bytes that arrived are read before the failure that came with them is weighed
+fun read(line: *pipe.Pipe, value: *call.Call, landed: pipe.Outcome) {
+    val awaiting_head: bool  = !call.headed(value);
+    val before:        usize = value.reader.held;
+    if (landed.bytes != 0) { value.answered = true; }
+    val parsed: wire.Parse = wire.read(?value.reader, value.buffer, before + landed.bytes,
+        landed.end, ?value.parsed);
+    value.body_bytes = value.body_bytes + (value.reader.held - before)::u64;
+    if (parsed == wire.PARSE_OK) {
+        call.complete(value);
+        ret;
+    }
+    if (parsed == wire.PARSE_LIMIT) {
+        call.fail(value, cause.TOO_LARGE);
+        ret;
+    }
+    if (parsed != wire.PARSE_INCOMPLETE) {
+        call.fail(value, cause.PROTOCOL);
+        ret;
+    }
+    if (landed.lost != cause.NONE) {
+        call.fail(value, landed.lost);
+        ret;
+    }
+
+    call.hold(value, awaiting_head && call.headed(value));
+    if (value.state != call.READING) { ret; }
+    # only a whole response fills the buffer and still wants more
+    if (call.room(value) == 0) {
+        call.fail(value, cause.TOO_LARGE);
+        ret;
+    }
+    pull(line, value);
+}
+
+# a call part way over http/1.1, with `text` where a read would have put it
+#[testing]
+fun part_way(value: *call.Call, buffer: *[256]u8, items: *[8]field.Field, text: str) bool {
+    memory.raw_copy((?buffer[0][0])::ptr, text::ptr, str_len(text));
+    value.buffer        = ?buffer[0][0];
+    value.capacity      = 256;
+    value.items         = ?items[0][0];
+    value.item_capacity = 8;
+    value.limits        = field.limits(8, 1024, 64, 256);
+    value.method        = method.GET;
+    value.max_body      = 256;
+    call.clear(value);
+    value.state = call.READING;
+    ret wire.begin(?value.reader, value.method, value.items, value.item_capacity,
+        value.limits, value.max_body);
+}
+
+test read__a_failed_read_that_brought_a_whole_response {
+    var value:  call.Call;
+    var buffer: [256]u8;
+    var items:  [8]field.Field;
+    val text:   str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+    if (!part_way(?value, ?buffer, ?items, text)) { ret 1; }
+    read(nil, ?value, pipe.Outcome{bytes: str_len(text), end: false, lost: cause.READ});
+    if (value.state != call.COMPLETE || !view.view_eq_str(value.parsed.body, "hi")) { ret 2; }
+}
+
+test read__a_failed_read_that_brought_part_of_one {
+    var value:  call.Call;
+    var buffer: [256]u8;
+    var items:  [8]field.Field;
+    val text:   str = "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhi";
+    if (!part_way(?value, ?buffer, ?items, text)) { ret 1; }
+    read(nil, ?value, pipe.Outcome{bytes: str_len(text), end: false, lost: cause.READ});
+    if (value.state != call.BROKEN || value.cause != cause.READ) { ret 2; }
+}

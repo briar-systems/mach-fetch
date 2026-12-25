@@ -1,0 +1,381 @@
+# the bytes of one connection: a socket, with TLS on it or not
+#
+# a pipe connects, may put TLS on what it connected, and then reads and writes at
+# once. each of those is a step: one is submitted, `notify` is called when
+# something has landed, and `take` hands over what it came to, once. whoever owns
+# the pipe sees no difference between a socket and TLS on it.
+#
+# what a cancelled step had moved is still reported, since bytes that left have
+# left and bytes that arrived have arrived.
+#
+# a pipe is closed in three stages, each waiting for the one before: its steps
+# land, so nothing writes to the memory they were given, then TLS is released,
+# and then the socket is closed. `quiet` tells that the first is over, and
+# `closed` that all are.
+
+use fetch.client.cause;
+use fetch.client.origination;
+#[testing]
+use tls_peer: fetch.client.peer;
+use pki.cert;
+use std.chrono.time;
+use io_error:  std.io.error;
+use io_handle: std.io.handle;
+use std.io.lifecycle;
+use io_route:   std.io.route;
+use io_runtime: std.io.runtime;
+use net_async:  std.net.async;
+use std.net.ip;
+use std.net.tcp;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.view;
+use tls_error: tls.error;
+
+fun operation_ok(outcome: cancel.Operation) bool {
+    ret sel outcome.ok;
+}
+
+fun transition_ok(outcome: cancel.Transition) bool {
+    ret (sel outcome.ok) && outcome.ok;
+}
+
+# the steps, each with a slot of its own. a handshake writes and reads by itself,
+# and is over before either is asked for
+pub def Step: usize;
+pub val CONNECT:   Step  = 0;
+pub val HANDSHAKE: Step  = 1;
+pub val WRITE:     Step  = 2;
+pub val READ:      Step  = 3;
+val     CLOSE:     Step  = 4;
+val     STEPS:     usize = 5;
+
+# called when a step may have landed
+pub def NotifyFun: fun(ptr);
+
+# what a step came to
+# ---
+# bytes: how many it moved, whether or not it failed
+# end:   a read found the end of what the peer sends, as its transport ends it
+# lost:  why the step failed, or cause.NONE
+pub rec Outcome {
+    bytes: usize;
+    end:   bool;
+    lost:  cause.Cause;
+}
+
+# ---
+# outstanding: submitted and not landed
+# landed:      landed and not taken
+# outcome:     what it came to
+rec Slot {
+    binding:     io_route.Binding;
+    outstanding: bool;
+    landed:      bool;
+    outcome:     Outcome;
+}
+
+# ---
+# driver:  submits its steps
+# owner:   what `notify` is called with
+# notify:  tells the owner that a step may have landed
+# slots:   a slot for each step
+# scope:   cancels the socket's steps
+# stream:  the socket, while stream_live
+# tls:     its TLS session, while there is one
+# secured: TLS is on it, or being put on it
+# closing: `close` was asked for
+# alert:   how TLS failed, or tls_error.OK
+pub rec Pipe {
+    driver:      *net_async.Driver;
+    owner:       ptr;
+    notify:      NotifyFun;
+    slots:       [STEPS]Slot;
+    scope:       cancel.Scope;
+    scope_live:  bool;
+    stream:      tcp.Stream;
+    stream_live: bool;
+    tls:         origination.Handle;
+    secured:     bool;
+    closing:     bool;
+    alert:       tls_error.Error;
+}
+
+# a pipe with nothing in it. it stays where it is made, since its steps land there
+# ---
+# pipe:   the pipe
+# driver: submits its steps, and outlives it
+# owner:  what notify is called with
+# notify: called when a step may have landed
+pub fun make(pipe: *Pipe, driver: *net_async.Driver, owner: ptr, notify: NotifyFun) {
+    pipe.driver      = driver;
+    pipe.owner       = owner;
+    pipe.notify      = notify;
+    pipe.scope_live  = false;
+    pipe.stream      = tcp.Stream{handle: io_handle.invalid_socket()};
+    pipe.stream_live = false;
+    pipe.tls         = origination.no_handle();
+    pipe.secured     = false;
+    pipe.closing     = false;
+    pipe.alert       = tls_error.OK;
+    var step: Step = 0;
+    for (step < STEPS) {
+        pipe.slots[step].binding     = io_route.make((pipe)::ptr, settle, step);
+        pipe.slots[step].outstanding = false;
+        pipe.slots[step].landed      = false;
+        step                         = step + 1;
+    }
+}
+
+fun renew_scope(pipe: *Pipe) bool {
+    if (pipe.scope_live) {
+        cancel.dnit(?pipe.scope);
+        pipe.scope_live = false;
+    }
+    if (!operation_ok(cancel.make_root(?pipe.scope, opt[time.Instant].none{}))) { ret false; }
+    pipe.scope_live = true;
+    ret true;
+}
+
+fun context_of(pipe: *Pipe, step: Step) usize {
+    ret io_route.context(?pipe.slots[step].binding);
+}
+
+fun submitted(pipe: *Pipe, step: Step, outcome: res[io_runtime.Token, io_error.Error]) bool {
+    if (sel outcome.err) { ret false; }
+    pipe.slots[step].outstanding = true;
+    ret true;
+}
+
+# starts to connect to `endpoint`
+pub fun connect(pipe: *Pipe, endpoint: ip.Endpoint) bool {
+    if (!renew_scope(pipe)) { ret false; }
+    ret submitted(pipe, CONNECT, net_async.submit_connect(pipe.driver, ?pipe.scope,
+        endpoint, context_of(pipe, CONNECT)));
+}
+
+# takes a socket that is connected already
+#[testing]
+pub fun adopt(pipe: *Pipe, stream: tcp.Stream) bool {
+    if (!renew_scope(pipe)) { ret false; }
+    pipe.stream      = stream;
+    pipe.stream_live = true;
+    ret true;
+}
+
+# starts to serve TLS on an adopted socket, as the peer of this library's tests
+#[testing]
+pub fun serve(pipe: *Pipe, speaks: origination.Offer) bool {
+    if (!tls_peer.serve(?pipe.tls, pipe.driver, ?pipe.stream, speaks)) { ret false; }
+    pipe.secured                      = true;
+    pipe.slots[HANDSHAKE].outstanding = true;
+    ret true;
+}
+
+# starts to put TLS on the connected socket
+# ---
+# pipe:  the pipe, connected
+# name:  the name the peer's certificate has to be for
+# trust: the anchors it is verified against
+# offer: the protocols offered
+# ret:   cause.NONE, or why it cannot start
+pub fun secure(pipe: *Pipe, name: view.View, trust: *cert.TrustStore,
+    offer: origination.Offer) cause.Cause {
+    if (origination.begin(?pipe.tls, pipe.driver, ?pipe.stream, name, trust, offer,
+        (pipe)::ptr, tls_landed) != origination.PENDING) {
+        if (origination.live() == origination.capacity()) { ret cause.CAPACITY; }
+        ret cause.HANDSHAKE;
+    }
+    pipe.secured                      = true;
+    pipe.slots[HANDSHAKE].outstanding = true;
+    ret cause.NONE;
+}
+
+# starts to read what arrives next into `buffer`, which stays as it is until the
+# step has landed
+pub fun read(pipe: *Pipe, buffer: *u8, length: usize) bool {
+    if (pipe.closing || busy(pipe, READ)) { ret false; }
+    if (pipe.secured) {
+        if (origination.start_read(pipe.tls, buffer, length) != origination.PENDING) { ret false; }
+        pipe.slots[READ].outstanding = true;
+        ret true;
+    }
+    ret submitted(pipe, READ, net_async.submit_read(pipe.driver, ?pipe.scope,
+        ?pipe.stream, buffer, length, context_of(pipe, READ)));
+}
+
+# starts to write `length` bytes of `buffer`, which stays as it is until the step
+# has landed. fewer may be written than were asked for
+pub fun write(pipe: *Pipe, buffer: *u8, length: usize) bool {
+    if (pipe.closing || busy(pipe, WRITE)) { ret false; }
+    if (pipe.secured) {
+        if (origination.start_write(pipe.tls, buffer, length) != origination.PENDING) { ret false; }
+        pipe.slots[WRITE].outstanding = true;
+        ret true;
+    }
+    ret submitted(pipe, WRITE, net_async.submit_write(pipe.driver, ?pipe.scope,
+        ?pipe.stream, buffer, length, context_of(pipe, WRITE)));
+}
+
+# whether a step is under way, or has landed and was not taken
+pub fun busy(pipe: *Pipe, step: Step) bool {
+    ret pipe.slots[step].outstanding || pipe.slots[step].landed;
+}
+
+# takes what a step came to, once it has landed. it is the only call that moves
+# TLS on where the bytes it needs were already in memory, so an owner asks again
+# after each step it starts
+pub fun take(pipe: *Pipe, step: Step, output: *Outcome) bool {
+    collect(pipe, step);
+    val slot: *Slot = ?pipe.slots[step];
+    if (!slot.landed) { ret false; }
+    slot.landed = false;
+    @output     = slot.outcome;
+    ret true;
+}
+
+# cancels every step under way. each still lands
+pub fun cancel_steps(pipe: *Pipe) {
+    origination.cancel_operations(pipe.tls);
+    if (pipe.scope_live && (pipe.slots[CONNECT].outstanding || (!pipe.secured
+        && (pipe.slots[READ].outstanding || pipe.slots[WRITE].outstanding)))) {
+        transition_ok(cancel.cancel(?pipe.scope));
+    }
+}
+
+# gives the connection up. what is under way is cancelled, and `notify` tells of
+# each stage until `closed`
+pub fun close(pipe: *Pipe) {
+    if (pipe.closing) { ret; }
+    pipe.closing = true;
+    cancel_steps(pipe);
+    advance_close(pipe);
+}
+
+# whether no step is under way, so nothing touches the memory they were given
+pub fun quiet(pipe: *Pipe) bool {
+    advance_close(pipe);
+    ret landed_all(pipe);
+}
+
+fun landed_all(pipe: *Pipe) bool {
+    ret !pipe.slots[CONNECT].outstanding && !pipe.slots[HANDSHAKE].outstanding
+        && !pipe.slots[READ].outstanding && !pipe.slots[WRITE].outstanding;
+}
+
+# whether a closed pipe has given everything back, and may be made again
+pub fun closed(pipe: *Pipe) bool {
+    ret pipe.closing && quiet(pipe) && !pipe.slots[CLOSE].outstanding
+        && !pipe.stream_live && !origination.active(pipe.tls) && !pipe.scope_live;
+}
+
+# the protocol the peer selected, on a secured pipe
+pub fun selected(pipe: *Pipe) origination.Selected {
+    ret origination.selected(pipe.tls);
+}
+
+# the stages of a close, as far as they go now
+fun advance_close(pipe: *Pipe) {
+    if (!pipe.closing) { ret; }
+    collect(pipe, HANDSHAKE);
+    collect(pipe, READ);
+    collect(pipe, WRITE);
+    if (!landed_all(pipe) || pipe.slots[CLOSE].outstanding) { ret; }
+    if (origination.active(pipe.tls)) {
+        if (!origination.release(pipe.tls)) { ret; }
+        pipe.tls = origination.no_handle();
+    }
+
+    # the scope that was cancelled cannot carry the close
+    if (pipe.stream_live && renew_scope(pipe)) {
+        pipe.stream_live = false;
+        if (submitted(pipe, CLOSE, net_async.submit_stream_close(pipe.driver, ?pipe.scope,
+            ?pipe.stream, lifecycle.ABORTIVE, context_of(pipe, CLOSE)))) { ret; }
+    }
+    pipe.stream_live = false;
+    if (pipe.scope_live) {
+        cancel.dnit(?pipe.scope);
+        pipe.scope_live = false;
+    }
+}
+
+fun handshake_cause(failure: tls_error.Error) cause.Cause {
+    if (failure == tls_error.BAD_CERTIFICATE || failure == tls_error.UNKNOWN_CA
+        || failure == tls_error.CERTIFICATE_EXPIRED
+        || failure == tls_error.HOSTNAME_MISMATCH
+        || failure == tls_error.UNSUPPORTED_ALGORITHM) { ret cause.UNTRUSTED; }
+    if (failure == tls_error.RESOURCE_LIMIT)          { ret cause.CAPACITY; }
+    if (failure == tls_error.NO_APPLICATION_PROTOCOL) { ret cause.VERSION; }
+    ret cause.HANDSHAKE;
+}
+
+fun land(pipe: *Pipe, step: Step, outcome: Outcome) {
+    pipe.slots[step].outstanding = false;
+    pipe.slots[step].landed      = true;
+    pipe.slots[step].outcome     = outcome;
+}
+
+# looks whether TLS has finished a step it runs
+fun collect(pipe: *Pipe, step: Step) {
+    if (!pipe.secured || !pipe.slots[step].outstanding
+        || (step != HANDSHAKE && step != READ && step != WRITE)) { ret; }
+    var lane: origination.Lane = origination.WRITING;
+    if (step == READ) { lane = origination.READING; }
+    val status: origination.Status = origination.poll(pipe.tls, lane);
+    if (status == origination.PENDING) { ret; }
+    val failed: bool    = status != origination.OK;
+    var result: Outcome = Outcome{bytes: origination.transferred(pipe.tls, lane),
+        end: false, lost: cause.NONE};
+    val reason: tls_error.Error = origination.failure(pipe.tls, lane);
+    if (failed) { pipe.alert = reason; }
+
+    # a peer ends TLS with a close of its own. the socket ending without one cuts
+    # what was sent short, even a body framed by the close (rfc 9112 section 9.8)
+    if (step == HANDSHAKE && failed)                { result.lost = handshake_cause(reason); }
+    or (step == WRITE && failed)                    { result.lost = cause.WRITE; }
+    or (step == READ && !failed)                    { result.end = result.bytes == 0 || origination.peer_closed(pipe.tls); }
+    or (step == READ && reason == tls_error.CLOSED) { result.lost = cause.PROTOCOL; }
+    or (step == READ)                               { result.lost = cause.READ; }
+    land(pipe, step, result);
+}
+
+# TLS took a completion of its own
+fun tls_landed(context: ptr) {
+    landed(context::*Pipe);
+}
+
+# every completion of a step on the socket itself lands here, routed by whoever
+# delivers its runtime
+fun settle(context: ptr, step: usize, completion: io_runtime.Completion) {
+    val pipe: *Pipe = context::*Pipe;
+    if (pipe == nil || step >= STEPS) { ret; }
+    var result: Outcome = Outcome{bytes: completion.bytes, end: false, lost: cause.NONE};
+    if (step == CONNECT) {
+        if (!completion.has_error) {
+            var connected: io_runtime.Completion = completion;
+            pipe.stream      = net_async.stream(?connected);
+            pipe.stream_live = true;
+        }
+        or { result.lost = cause.CONNECT; }
+        result.bytes = 0;
+    }
+    or (step == WRITE && (completion.has_error || completion.bytes == 0)) { result.lost = cause.WRITE; }
+    or (step == READ) {
+        # a cancelled read reports no bytes without the stream having ended
+        if (completion.has_error) { result.lost = cause.READ; }
+        or                        { result.end = completion.bytes == 0 || completion.end_of_stream; }
+    }
+    land(pipe, step, result);
+    if (step == CLOSE) { pipe.slots[CLOSE].landed = false; }
+    landed(pipe);
+}
+
+fun landed(pipe: *Pipe) {
+    advance_close(pipe);
+    pipe.notify(pipe.owner);
+}

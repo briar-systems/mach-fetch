@@ -1,0 +1,91 @@
+[project]
+id = "live"
+version = "0.0.0"
+mach = "^8"
+src = "src"
+work = "out/{target.name}/{profile.name}"
+
+[target.linux-x86_64]
+arch = "x86_64"
+sys = "linux"
+abi = "sysv64"
+
+[target.linux-arm64]
+arch = "aarch64"
+sys = "linux"
+abi = "aapcs64"
+
+[target.linux-riscv64]
+arch = "riscv64"
+sys = "linux"
+abi = "lp64d"
+
+[target.windows-x86_64]
+arch = "x86_64"
+sys = "windows"
+abi = "win64"
+
+[target.windows-aarch64]
+arch = "aarch64"
+sys = "windows"
+abi = "aapcs64win"
+
+[target.darwin-x86_64]
+arch = "x86_64"
+sys = "darwin"
+abi = "sysv64"
+
+[target.darwin-aarch64]
+arch = "aarch64"
+sys = "darwin"
+abi = "darwinpcs"
+
+[profile.debug]
+default = true
+optimize = false
+debug = false
+simd = "scalarize"
+
+[profile.release]
+optimize = true
+debug = false
+simd = "scalarize"
+
+[artifact.live]
+kind = "bin"
+entry = "main.mach"
+out = "{project.work}/bin/live{artifact.suffix}"
+targets = ["*"]
+link = []
+need = []
+
+[dep.std]
+git = "https://github.com/briar-systems/mach-std"
+version = "^11.11.0"
+pin = "f1a4432b66bdd812737f5223047fd68b4995ae7f"
+
+[dep.crypto]
+git = "https://github.com/briar-systems/mach-crypto"
+version = "^0.31.2"
+pin = "41af92f7c667675b6a9b33ef8a89f98260bcf232"
+
+[dep.pki]
+git = "https://github.com/briar-systems/mach-pki"
+version = "^0.6.0"
+pin = "6117a5b39808402d57b71076533798c2bae0281d"
+
+[dep.tls]
+git = "https://github.com/briar-systems/mach-tls"
+version = "^0.21.0"
+pin = "6a580fb333356fd5dffef4315825272b58aff6d9"
+
+[dep.http]
+git = "https://github.com/briar-systems/mach-http"
+version = "^0.32.2"
+pin = "b20af4e299f1a8e468eabfc0cf8d665ba956dbad"
+
+[dep.encoding]
+pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"
+
+[dep.fetch]
+path = "../.."
