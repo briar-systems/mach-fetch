@@ -1,7 +1,7 @@
 # the identity a TLS peer serves in this library's tests
 #
 # test/tls holds a root and a leaf for peer.test, written by its generate.sh.
-# the server's engine and configuration are one per test process, since a record
+# the server's engines and configuration are the test process's, since a record
 # with secrets in it cannot sit in a fixture that is erased to `ptr`.
 
 #[testing]
@@ -23,13 +23,11 @@ use pki.cert;
 #[testing]
 use pki.load;
 #[testing]
-use std.net.async;
-#[testing]
-use std.net.tcp;
-#[testing]
 use std.types.bool.bool;
 #[testing]
 use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
 #[testing]
 use std.types.size.usize;
 #[testing]
@@ -46,6 +44,8 @@ use tls.server;
 use tls.session;
 #[testing]
 use tls.tls13;
+#[testing]
+use tls_transport: tls.transport;
 
 # the name the leaf is for
 #[testing]
@@ -96,7 +96,9 @@ var time_source:   clock.Source;
 #[testing]
 var configuration: config.ServerConfig;
 #[testing]
-var engine:        server.Handshake;
+var engines:       [2]server.Handshake;
+#[testing]
+var served:        usize;
 
 # the anchors that verify the leaf
 #[testing]
@@ -106,12 +108,23 @@ pub fun trust() *cert.TrustStore {
     ret ?anchors;
 }
 
-# serves the leaf over a socket the test accepted, once per test process
+# serves the leaf over what the test accepted, twice in a test process: once to be a
+# proxy and once to be the origin behind it
 # ---
-# speaks: the protocols it takes, http/2 before http/1.1
+# speaks: the protocols it takes, http/2 before http/1.1. a client that offers none
+#         of them is refused, and with none at all it says nothing of protocols
 #[testing]
-pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.Stream,
-    speaks: proposal.Offer) bool {
+pub fun serve(output: *origination.Handle, lower: *tls_transport.Transport,
+    speaks: proposal.Offer, owner: ptr, notify: origination.NotifyFun) bool {
+    if (served == 0 && !identify()) { ret false; }
+    speak(speaks);
+    served = served + 1;
+    ret origination.serve(output, lower, ?engines[served - 1], ?configuration, owner, notify);
+}
+
+# loads the leaf and its key
+#[testing]
+fun identify() bool {
     var i: usize = 0;
     for (i < 48) {
         key_bytes[i] = LEAF_KEY[i];
@@ -127,7 +140,11 @@ pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.S
     store      = credentials.empty_store();
     if (credentials.initialize(?generation, ?identity, 1, 0, nil, false) != contracts.OK
         || credentials.initialize_store(?store, ?generation) != contracts.OK) { ret false; }
+    ret true;
+}
 
+#[testing]
+fun speak(speaks: proposal.Offer) {
     var taken: usize = 0;
     if (speaks.h2) {
         alpn[taken] = config.ProtocolName{data: "h2", len: 2};
@@ -146,6 +163,7 @@ pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.S
     configuration               = config.no_server_config();
     configuration.alpn          = ?alpn[0];
     configuration.alpn_len      = taken;
+    configuration.require_alpn  = taken != 0;
     configuration.credentials   = ?store;
     configuration.versions      = ?versions[0];
     configuration.version_len   = 1;
@@ -159,11 +177,11 @@ pub fun serve(output: *origination.Handle, driver: *async.Driver, socket: *tcp.S
     configuration.clock         = ?time_source;
     configuration.limits        = config.production_limits();
     configuration.replay_policy = session.REPLAY_PERMISSIVE;
-    ret origination.serve(output, driver, socket, ?engine, ?configuration);
 }
 
-# gives back what a handshake that failed still holds, once its stream is gone
+# gives back what the last handshake still holds when it failed, once its stream is
+# gone
 #[testing]
 pub fun stop() {
-    server.destroy(?engine);
+    server.destroy(?engines[served - 1]);
 }

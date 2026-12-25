@@ -1,0 +1,498 @@
+# the proxies requests go through
+#
+# a program names a proxy for its http requests and one for its https requests, and
+# the hosts that are reached without them. an http request is sent to its proxy, which
+# asks the origin. for an https one the proxy only opens a tunnel, and TLS goes on
+# from end to end through it. either proxy may itself be reached over TLS.
+#
+# nothing is read from the environment unless `from_environment` is called.
+
+use encoding.base64;
+use fetch.client.endpoints;
+use fetch.client.origins;
+use fetch.client.url;
+use http.core.field;
+use std.memory;
+use std.net.ip;
+use std.process.env;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view;
+
+# the longest `proxy-authorization` value
+pub val MAX_AUTHORIZATION: usize = 1024;
+# the most bytes that name the exempt hosts
+pub val MAX_EXEMPT: usize = 4096;
+
+# the most bytes of a user and a password that `basic` takes
+val MAX_CREDENTIALS: usize = 512;
+
+# a proxy, or none
+# ---
+# set:               there is one
+# at:                where it is, and whether over TLS
+# authorization:     what lets a client use it, as `proxy-authorization` has it
+# authorization_len: how long that is, zero for nothing
+pub rec Proxy {
+    set:               bool;
+    at:                origins.Key;
+    authorization:     [MAX_AUTHORIZATION]u8;
+    authorization_len: usize;
+}
+
+# which proxy a request goes through
+# ---
+# http:       the one for http urls
+# https:      the one for https urls
+# exempt:     the hosts reached without either, see `except`
+# exempt_len: how long that is
+pub rec Proxies {
+    http:       Proxy;
+    https:      Proxy;
+    exempt:     [MAX_EXEMPT]u8;
+    exempt_len: usize;
+}
+
+pub fun none() Proxies {
+    ret Proxies{};
+}
+
+# names a proxy
+# ---
+# output: the proxy
+# from:   its url, `http://proxy.example:3128` or `https://` for one reached over TLS.
+#         without a scheme it is http. a user and password in it are sent as basic
+#         credentials
+# ret:    false for a url that names none
+pub fun make(output: *Proxy, from: view.View) bool {
+    @output = Proxy{};
+    var scheme: view.View = view.view("http://", 7);
+    var rest:   view.View = from;
+    if (view.view_starts_with(from, view.view("http://", 7))) { rest = tail(from, 7); }
+    or (view.view_starts_with(from, view.view("https://", 8))) {
+        scheme = view.view("https://", 8);
+        rest   = tail(from, 8);
+    }
+
+    # the credentials are taken off, since no url that is gone to has any
+    var at: usize = rest.len;
+    var i:  usize = 0;
+    for (i < rest.len && rest.data[i] != '/') {
+        if (rest.data[i] == '@') { at = i; }
+        i = i + 1;
+    }
+    if (at != rest.len) {
+        if (!in_url(output, view.view(rest.data, at))) { ret false; }
+        rest = tail(rest, at + 1);
+    }
+
+    var whole: [url.MAX_AUTHORITY_BYTES + 16]u8;
+    if (rest.len + scheme.len > $length_of(whole)) { ret false; }
+    memory.raw_copy((?whole[0])::ptr, scheme.data::ptr, scheme.len);
+    memory.raw_copy((?whole[scheme.len])::ptr, rest.data::ptr, rest.len);
+    var target: url.Target;
+    if (!url.split(view.view(?whole[0], scheme.len + rest.len), ?target)
+        || !view.view_eq_str(target.path, "/")) { ret false; }
+    origins.key(?output.at, target);
+    output.set = true;
+    ret true;
+}
+
+fun tail(text: view.View, at: usize) view.View {
+    if (at >= text.len) { ret view.view(nil, 0); }
+    ret view.view(?text.data[at], text.len - at);
+}
+
+fun digit_of(c: u8) i32 {
+    if (c >= '0' && c <= '9') { ret (c - '0')::i32; }
+    if (c >= 'a' && c <= 'f') { ret (c - 'a')::i32 + 10; }
+    if (c >= 'A' && c <= 'F') { ret (c - 'A')::i32 + 10; }
+    ret -1;
+}
+
+# take the credentials of a url, in which any byte may be escaped
+fun in_url(output: *Proxy, credentials: view.View) bool {
+    var plain: [MAX_CREDENTIALS]u8;
+    var len:   usize = 0;
+    var split: usize = credentials.len;
+    var i:     usize = 0;
+    for (i < credentials.len) {
+        var c: u8 = credentials.data[i];
+        if (len == MAX_CREDENTIALS)               { ret false; }
+        if (c == ':' && split == credentials.len) { split = len; }
+        if (c == '%') {
+            if (credentials.len - i < 3) { ret false; }
+            val high: i32 = digit_of(credentials.data[i + 1]);
+            val low:  i32 = digit_of(credentials.data[i + 2]);
+            if (high < 0 || low < 0) { ret false; }
+            c = (high * 16 + low)::u8;
+            i = i + 2;
+        }
+        plain[len] = c;
+        len        = len + 1;
+        i          = i + 1;
+    }
+    if (split == credentials.len) { ret basic(output, view.view(?plain[0], len), view.view(nil, 0)); }
+    ret basic(output, view.view(?plain[0], split), tail(view.view(?plain[0], len), split + 1));
+}
+
+# has a proxy told who asks, by a user and a password (rfc 7617)
+# ---
+# ret: false when they are too long, or the user has a colon
+pub fun basic(proxy: *Proxy, user: view.View, password: view.View) bool {
+    var plain: [MAX_CREDENTIALS + 1]u8;
+    val size:  usize = user.len + 1 + password.len;
+    if (user.len > MAX_CREDENTIALS || password.len > MAX_CREDENTIALS || size > MAX_CREDENTIALS) { ret false; }
+    var i: usize = 0;
+    for (i < user.len) {
+        if (user.data[i] == ':') { ret false; }
+        plain[i] = user.data[i];
+        i        = i + 1;
+    }
+    plain[user.len] = ':';
+    if (password.len != 0) { memory.raw_copy((?plain[user.len + 1])::ptr, password.data::ptr, password.len); }
+
+    var value: [MAX_AUTHORIZATION]u8;
+    memory.raw_copy((?value[0])::ptr, ("Basic ")::ptr, 6);
+    val length: usize = base64.encode(?plain[0], size, ?value[6], MAX_AUTHORIZATION - 6);
+    ret length != 0 && authorize(proxy, view.view(?value[0], 6 + length));
+}
+
+# has a proxy told who asks, by a whole `proxy-authorization` value such as a bearer
+# token. it goes to the proxy alone
+pub fun authorize(proxy: *Proxy, value: view.View) bool {
+    if (value.len > MAX_AUTHORIZATION || !field.valid_value(value)) { ret false; }
+    if (value.len != 0)                                             { memory.raw_copy((?proxy.authorization[0])::ptr, value.data::ptr, value.len); }
+    proxy.authorization_len = value.len;
+    ret true;
+}
+
+pub fun authorization_of(proxy: *Proxy) view.View {
+    ret view.view(?proxy.authorization[0], proxy.authorization_len);
+}
+
+# names the hosts that are reached without a proxy, separated by commas or spaces, as
+# `NO_PROXY` has them
+#
+# `*` is every host. a name is that host and the hosts below it, whether or not it
+# begins with a dot. an address is that address, and `10.0.0.0/8` those that begin as
+# it does. a name or an address with a port counts for that port alone.
+# ---
+# ret: false when the list is too long
+pub fun except(proxies: *Proxies, list: view.View) bool {
+    if (list.len > MAX_EXEMPT) { ret false; }
+    if (list.len != 0)         { memory.raw_copy((?proxies.exempt[0])::ptr, list.data::ptr, list.len); }
+    proxies.exempt_len = list.len;
+    ret true;
+}
+
+# the proxy that a request for `target` goes through, or nil for none
+pub fun chosen(proxies: *Proxies, target: url.Target) *Proxy {
+    var proxy: *Proxy = ?proxies.http;
+    if (target.secure)                           { proxy = ?proxies.https; }
+    if (!proxy.set || exempted(proxies, target)) { ret nil; }
+    ret proxy;
+}
+
+# whether two proxies are one and are told the same. nil is none
+pub fun same(a: *Proxy, b: *Proxy) bool {
+    val some: bool = a != nil && a.set;
+    if (some != (b != nil && b.set)) { ret false; }
+    ret !some || (a.at.port == b.at.port && a.at.secure == b.at.secure
+        && origins.same_host(?a.at.host[0], a.at.host_len, origins.host_of(?b.at))
+        && view.view_eq(authorization_of(a), authorization_of(b)));
+}
+
+fun separates(c: u8) bool {
+    ret c == ',' || c == ' ' || c == '\t';
+}
+
+fun exempted(proxies: *Proxies, target: url.Target) bool {
+    var at: usize = 0;
+    for (at < proxies.exempt_len) {
+        var ends: usize = at;
+        for (ends < proxies.exempt_len && !separates(proxies.exempt[ends])) { ends = ends + 1; }
+        if (ends != at && covers(view.view(?proxies.exempt[at], ends - at), target)) { ret true; }
+        at = ends + 1;
+    }
+    ret false;
+}
+
+fun count_of(text: view.View, wanted: u8) usize {
+    var count: usize = 0;
+    var i:     usize = 0;
+    for (i < text.len) {
+        if (text.data[i] == wanted) { count = count + 1; }
+        i = i + 1;
+    }
+    ret count;
+}
+
+fun find(text: view.View, wanted: u8) usize {
+    var i: usize = 0;
+    for (i < text.len && text.data[i] != wanted) { i = i + 1; }
+    ret i;
+}
+
+# a number in decimal of at most five digits, or -1
+fun number(text: view.View) i32 {
+    if (text.len == 0 || text.len > 5) { ret -1; }
+    var value: i32   = 0;
+    var i:     usize = 0;
+    for (i < text.len) {
+        if (text.data[i] < '0' || text.data[i] > '9') { ret -1; }
+        value = value * 10 + (text.data[i] - '0')::i32;
+        i     = i + 1;
+    }
+    ret value;
+}
+
+# whether one entry of the list has the target in it
+fun covers(entry: view.View, target: url.Target) bool {
+    if (view.view_eq_str(entry, "*")) { ret true; }
+    val slash: usize = find(entry, '/');
+    if (slash != entry.len) {
+        ret within(view.view(entry.data, slash), number(tail(entry, slash + 1)), target.host);
+    }
+
+    # an address of colons has its port behind brackets, and anything else behind one
+    var host: view.View = entry;
+    var port: view.View = view.view(nil, 0);
+    if (entry.data[0] == '[') {
+        val ends: usize = find(entry, ']');
+        host = tail(view.view(entry.data, ends), 1);
+        port = tail(entry, ends + 1);
+    }
+    or (count_of(entry, ':') == 1) {
+        val colon: usize = find(entry, ':');
+        host = view.view(entry.data, colon);
+        port = tail(entry, colon);
+    }
+    if (port.len != 0 && (port.data[0] != ':' || number(tail(port, 1)) != target.port::i32)) { ret false; }
+
+    # nothing is below an address, however much it looks like it
+    var address: endpoints.List;
+    if (endpoints.literal(target.host, 0, ?address)) { ret within(host, -1, target.host); }
+    if (host.len != 0 && host.data[0] == '*')        { host = tail(host, 1); }
+    if (host.len != 0 && host.data[0] == '.')        { host = tail(host, 1); }
+    ret host.len != 0 && below(host, target.host);
+}
+
+# whether `host` is `name` or a host below it
+fun below(name: view.View, host: view.View) bool {
+    if (name.len > host.len) { ret false; }
+    val from: usize = host.len - name.len;
+    ret (from == 0 || host.data[from - 1] == '.')
+        && origins.same_host(name.data, name.len, tail(host, from));
+}
+
+# whether `host` is an address whose first bits are those of `network`
+# ---
+# bits: how many, or -1 for all
+fun within(network: view.View, bits: i32, host: view.View) bool {
+    var a: endpoints.List;
+    var b: endpoints.List;
+    if (!endpoints.literal(network, 0, ?a) || !endpoints.literal(host, 0, ?b)) { ret false; }
+    val left:  *ip.Addr = ?a.items[0].addr;
+    val right: *ip.Addr = ?b.items[0].addr;
+    if (left.is_v6 != right.is_v6) { ret false; }
+    var x:    *u8 = ?left.v4.octets[0];
+    var y:    *u8 = ?right.v4.octets[0];
+    var size: i32 = 32;
+    if (left.is_v6 != 0) {
+        x    = ?left.v6.octets[0];
+        y    = ?right.v6.octets[0];
+        size = 128;
+    }
+    var rest: i32 = bits;
+    if (rest < 0)    { rest = size; }
+    if (rest > size) { ret false; }
+
+    var i: usize = 0;
+    for (rest > 0) {
+        var mask: u8 = 0xff;
+        if (rest < 8)                    { mask = 0xff << (8 - rest)::u8; }
+        if (((x[i] ^ y[i]) & mask) != 0) { ret false; }
+        rest = rest - 8;
+        i    = i + 1;
+    }
+    ret true;
+}
+
+# reads a variable as `env.get` does
+def LookupFun: fun(str, *u8, usize) res[opt[usize], env.EnvError];
+
+# what a variable came to
+def Found: u8;
+val UNSET:    Found = 0;
+val GIVEN:    Found = 1;
+val UNUSABLE: Found = 2;
+
+# the first of two variables that is set to something
+fun look_up(lookup: LookupFun, first: str, second: str, output: *[MAX_EXEMPT + 1]u8,
+    length: *usize) Found {
+    var name: str   = first;
+    var i:    usize = 0;
+    for (i < 2) {
+        val got: res[opt[usize], env.EnvError] = lookup(name, ?output[0][0], MAX_EXEMPT + 1);
+        if (sel got.err) { ret UNUSABLE; }
+        if (sel got.ok.some) {
+            if (got.ok.some > MAX_EXEMPT) { ret UNUSABLE; }
+            if (got.ok.some != 0) {
+                @length = got.ok.some;
+                ret GIVEN;
+            }
+        }
+        name = second;
+        i    = i + 1;
+    }
+    ret UNSET;
+}
+
+# set a proxy from the environment, when a variable names one
+fun take(lookup: LookupFun, first: str, second: str, output: *Proxy) bool {
+    var text:   [MAX_EXEMPT + 1]u8;
+    var length: usize = 0;
+    val found:  Found = look_up(lookup, first, second, ?text, ?length);
+    if (found == UNSET) { ret true; }
+    ret found == GIVEN && make(output, view.view(?text[0], length));
+}
+
+fun gather(output: *Proxies, lookup: LookupFun) bool {
+    @output = none();
+    if (!take(lookup, "all_proxy", "ALL_PROXY", ?output.http)) { ret false; }
+    output.https = output.http;
+    if (!take(lookup, "https_proxy", "HTTPS_PROXY", ?output.https)) { ret false; }
+
+    # a cgi program is given a request's `proxy` field as HTTP_PROXY, which is then
+    # not the machine's owner speaking
+    var text:   [MAX_EXEMPT + 1]u8;
+    var length: usize = 0;
+    var second: str   = "HTTP_PROXY";
+    if (look_up(lookup, "REQUEST_METHOD", "REQUEST_METHOD", ?text, ?length) != UNSET) { second = "http_proxy"; }
+    if (!take(lookup, "http_proxy", second, ?output.http))                            { ret false; }
+
+    val found: Found = look_up(lookup, "no_proxy", "NO_PROXY", ?text, ?length);
+    if (found == UNSET) { ret true; }
+    ret found == GIVEN && except(output, view.view(?text[0], length));
+}
+
+# reads the proxies that the environment names, as most programs that fetch do:
+# `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` for what neither of those covers, and
+# `NO_PROXY` for the hosts reached without. a name in small letters goes first
+# ---
+# output: the proxies, none where nothing is set
+# ret:    false when a variable is set to what this client cannot use, such as a socks
+#         proxy. going on without a proxy is then the caller's to decide
+pub fun from_environment(output: *Proxies) bool {
+    ret gather(output, env.get);
+}
+
+#[testing]
+fun of(text: str) view.View {
+    ret view.view(text, str_len(text));
+}
+
+test make__what_a_url_names {
+    var p: Proxy;
+    if (!make(?p, of("http://proxy.test:3128")) || p.at.secure || p.at.port != 3128
+        || !view.view_eq_str(origins.host_of(?p.at), "proxy.test") || p.authorization_len != 0) { ret 1; }
+    if (!make(?p, of("proxy.test:8080/")) || p.at.secure || p.at.port != 8080) { ret 2; }
+    if (!make(?p, of("https://Aladdin:open%20sesame@[::1]")) || !p.at.secure || p.at.port != 443
+        || !view.view_eq_str(origins.host_of(?p.at), "::1")
+        || !view.view_eq_str(authorization_of(?p), "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")) { ret 3; }
+
+    # a user alone has an empty password, and a password its own colons
+    if (!make(?p, of("http://a@b")) || !view.view_eq_str(authorization_of(?p), "Basic YTo="))         { ret 4; }
+    if (!make(?p, of("http://a:b:c@d")) || !view.view_eq_str(authorization_of(?p), "Basic YTpiOmM=")) { ret 5; }
+
+    if (make(?p, of("socks5://proxy.test:1080")) || make(?p, of("http://proxy.test/path"))
+        || make(?p, of("")) || make(?p, of("http://a%2@b")) || p.set) { ret 6; }
+}
+
+#[testing]
+fun exempts(list: str, text: str) bool {
+    var proxies: Proxies = none();
+    var target:  url.Target;
+    make(?proxies.http, of("proxy.test"));
+    except(?proxies, of(list));
+    ret url.split(of(text), ?target) && chosen(?proxies, target) == nil;
+}
+
+test chosen__the_hosts_that_need_no_proxy {
+    if (exempts("", "http://a.test/") || !exempts("*", "http://a.test/"))                         { ret 1; }
+    if (!exempts("b.test, a.TEST", "http://A.test/") || !exempts("a.test", "http://x.y.a.test/")) { ret 2; }
+    if (!exempts(".a.test", "http://a.test/") || !exempts("*.a.test", "http://x.a.test/"))        { ret 3; }
+    if (exempts("a.test", "http://ba.test/") || exempts("x.a.test", "http://a.test/"))            { ret 4; }
+    if (!exempts("a.test:81", "http://a.test:81/") || exempts("a.test:81", "http://a.test/"))     { ret 5; }
+
+    if (!exempts("127.0.0.1", "http://127.0.0.1:9/") || exempts("127.0.0.1", "http://127.0.0.2/")) { ret 6; }
+    if (!exempts("10.0.0.0/8", "http://10.9.8.7/") || exempts("10.0.0.0/8", "http://11.0.0.1/")
+        || !exempts("10.0.0.0/13", "http://10.7.0.1/") || exempts("10.0.0.0/13", "http://10.8.0.1/")
+        || exempts("10.0.0.0/33", "http://10.0.0.0/") || exempts("10.0.0.0/8", "http://a.test/")) { ret 7; }
+    if (!exempts("::1", "http://[::1]/") || !exempts("[::1]:81", "http://[0::1]:81/")
+        || exempts("[::1]:81", "http://[::1]/") || !exempts("fe80::/10", "http://[fe90::1]/")) { ret 8; }
+
+    # an address is no name, so nothing is below one
+    if (exempts("0.0.1", "http://127.0.0.1/")) { ret 9; }
+}
+
+test chosen__by_the_scheme {
+    var proxies: Proxies = none();
+    var target:  url.Target;
+    make(?proxies.https, of("proxy.test"));
+    url.split(of("https://a.test/"), ?target);
+    if (chosen(?proxies, target) != ?proxies.https) { ret 1; }
+    url.split(of("http://a.test/"), ?target);
+    if (chosen(?proxies, target) != nil) { ret 2; }
+}
+
+# the environment a test has
+#[testing]
+var given:  [4]str;
+#[testing]
+var values: [4]str;
+
+#[testing]
+fun look(name: str, output: *u8, capacity: usize) res[opt[usize], env.EnvError] {
+    var i: usize = 0;
+    for (i < 4) {
+        if (given[i] != nil && view.view_eq_str(of(given[i]), name)) {
+            memory.raw_copy(output::ptr, values[i]::ptr, str_len(values[i]));
+            ret res[opt[usize], env.EnvError].ok{opt[usize].some{str_len(values[i])}};
+        }
+        i = i + 1;
+    }
+    ret res[opt[usize], env.EnvError].ok{opt[usize].none{}};
+}
+
+#[testing]
+fun set(index: usize, name: str, value: str) {
+    given[index]  = name;
+    values[index] = value;
+}
+
+test from_environment__what_each_variable_is_for {
+    var proxies: Proxies;
+    if (!gather(?proxies, look) || proxies.http.set || proxies.https.set) { ret 1; }
+    set(0, "ALL_PROXY", "all.test");
+    set(1, "HTTP_PROXY", "loud.test");
+    set(2, "NO_PROXY", "a.test");
+    if (!gather(?proxies, look) || !view.view_eq_str(origins.host_of(?proxies.https.at), "all.test")
+        || !view.view_eq_str(origins.host_of(?proxies.http.at), "loud.test")
+        || proxies.exempt_len != 6) { ret 2; }
+
+    # what a request can set is not believed
+    set(3, "REQUEST_METHOD", "GET");
+    if (!gather(?proxies, look) || !view.view_eq_str(origins.host_of(?proxies.http.at), "all.test")) { ret 3; }
+    set(3, "http_proxy", "quiet.test");
+    if (!gather(?proxies, look) || !view.view_eq_str(origins.host_of(?proxies.http.at), "quiet.test")) { ret 4; }
+    set(0, "https_proxy", "socks5://a.test");
+    if (gather(?proxies, look)) { ret 5; }
+}

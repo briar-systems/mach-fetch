@@ -76,13 +76,13 @@ pin = "6117a5b39808402d57b71076533798c2bae0281d"
 
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
-version = "^0.21.0"
-pin = "6a580fb333356fd5dffef4315825272b58aff6d9"
+version = "^0.21.1"
+pin = "f45b223dbd974bfc97b2e04d01efcc622b09f7cc"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.32.3"
-pin = "ddecbc0c0eaf27b190e2c11a8dfea16262ed2736"
+version = "^0.32.4"
+pin = "d76607e4d341ffd1eee974e4ae03706c5b089190"
 
 [dep.quic]
 git = "https://github.com/briar-systems/mach-quic"

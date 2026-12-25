@@ -1,0 +1,133 @@
+# the way through a proxy to an origin
+#
+# the proxy is asked with CONNECT to reach the origin, and once it says that it has,
+# what is written to it is the origin's (rfc 9110 section 9.3.6). the bytes of either
+# side start only then, so anything that comes along with the answer is not the
+# origin's.
+
+use fetch.client.cause;
+use fetch.client.origins;
+use fetch.client.pipe;
+use fetch.client.proxy;
+use fetch.client.wire;
+use http.core.field;
+use http.core.method;
+use A: std.allocator;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+
+val REQUEST_BYTES: usize = 4096;
+val ANSWER_BYTES:  usize = 2048;
+val FIELDS:        usize = 64;
+
+pub def State: u8;
+pub val RUNNING: State = 1;
+pub val THROUGH: State = 2;
+# there is no way through. `lost` says why
+pub val LOST: State = 3;
+
+# ---
+# request: what the proxy is asked, `length` bytes
+# sent:    how much of it has left
+# buffer:  what arrives
+# reader:  the answer being read
+# parsed:  the answer so far
+# lost:    why there is no way through
+# status:  what the proxy said when it refused, or zero
+pub rec Tunnel {
+    request: [REQUEST_BYTES]u8;
+    length:  usize;
+    sent:    usize;
+    buffer:  [ANSWER_BYTES]u8;
+    items:   [FIELDS]field.Field;
+    reader:  wire.Reader;
+    parsed:  wire.Parsed;
+    lost:    cause.Cause;
+    status:  u16;
+}
+
+# begins to ask for a way
+# ---
+# heap:   where the tunnel comes from
+# line:   the connection to the proxy, with nothing under way
+# origin: where the way leads
+# via:    the proxy
+# ret:    the tunnel, which `free` gives back once the line is quiet, or nil when there
+#         is no memory for it
+pub fun open(heap: *A.Allocator, line: *pipe.Pipe, origin: *origins.Key, via: *proxy.Proxy) *Tunnel {
+    val made: res[*Tunnel, A.Error] = A.allocate[Tunnel](heap, 1);
+    if (sel made.err) { ret nil; }
+    val tunnel: *Tunnel = made.ok;
+    tunnel.sent          = 0;
+    tunnel.lost          = cause.NONE;
+    tunnel.status        = 0;
+    tunnel.parsed.fields = nil;
+    tunnel.length        = wire.encode_connect(origins.host_of(origin), origin.port,
+        proxy.authorization_of(via), ?tunnel.request[0], REQUEST_BYTES);
+    if (tunnel.length == 0 || !wire.begin(?tunnel.reader, method.CONNECT, ?tunnel.items[0], FIELDS,
+        field.limits(FIELDS, wire.MAX_HEAD_BYTES, 256, wire.MAX_HEAD_BYTES), ANSWER_BYTES::u64)) {
+        lose(tunnel, cause.REQUEST);
+        ret tunnel;
+    }
+    if (!pipe.write(line, ?tunnel.request[0], tunnel.length)) { lose(tunnel, cause.CONNECT); }
+    ret tunnel;
+}
+
+pub fun free(tunnel: *Tunnel, heap: *A.Allocator) {
+    A.deallocate[Tunnel](heap, tunnel, 1);
+}
+
+fun lose(tunnel: *Tunnel, why: cause.Cause) {
+    tunnel.lost = why;
+}
+
+# take what has landed on the line. never waits
+pub fun advance(tunnel: *Tunnel, line: *pipe.Pipe) State {
+    var landed: pipe.Outcome;
+    for {
+        if (tunnel.lost != cause.NONE) { ret LOST; }
+        if (pipe.take(line, pipe.WRITE, ?landed)) {
+            tunnel.sent = tunnel.sent + landed.bytes;
+            if (tunnel.sent == tunnel.length)                                                 { listen(tunnel, line); }
+            or (landed.lost != cause.NONE || landed.bytes == 0)                               { lose(tunnel, cause.CONNECT); }
+            or (!pipe.write(line, ?tunnel.request[tunnel.sent], tunnel.length - tunnel.sent)) { lose(tunnel, cause.CONNECT); }
+            cnt;
+        }
+        if (pipe.take(line, pipe.READ, ?landed)) {
+            if (hear(tunnel, line, landed)) { ret THROUGH; }
+            cnt;
+        }
+        ret RUNNING;
+    }
+}
+
+fun listen(tunnel: *Tunnel, line: *pipe.Pipe) {
+    if (!pipe.read(line, ?tunnel.buffer[0], ANSWER_BYTES)) { lose(tunnel, cause.CONNECT); }
+}
+
+# read what arrived of the answer
+# ---
+# ret: whether it says that there is a way
+fun hear(tunnel: *Tunnel, line: *pipe.Pipe, landed: pipe.Outcome) bool {
+    val read: wire.Parse = wire.read(?tunnel.reader, ?tunnel.buffer[0], landed.bytes, landed.end,
+        ?tunnel.parsed);
+    if (tunnel.parsed.fields != nil) {
+        val code: u16 = tunnel.parsed.status::u16;
+        if (code >= 200 && code < 300) {
+            if (read == wire.PARSE_OK && tunnel.parsed.behind == 0) { ret true; }
+            lose(tunnel, cause.PROTOCOL);
+            ret false;
+        }
+        tunnel.status = code;
+        lose(tunnel, cause.PROXY);
+        ret false;
+    }
+    if (read == wire.PARSE_INVALID && !landed.end) { lose(tunnel, cause.PROTOCOL); }
+    or (read == wire.PARSE_LIMIT)                  { lose(tunnel, cause.PROTOCOL); }
+    or (landed.lost != cause.NONE || landed.end)   { lose(tunnel, cause.CONNECT); }
+    or                                             { listen(tunnel, line); }
+    ret false;
+}

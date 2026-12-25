@@ -8,11 +8,14 @@ pub def Cause: u8;
 pub val NONE: Cause = 0;
 # the url's host did not resolve, or the url is not http or https
 pub val ADDRESS: Cause = 1;
+# no address of the origin, or of the proxy in front of it, was connected to, or the
+# proxy hung up when it was asked for a way
 pub val CONNECT: Cause = 2;
 pub val WRITE:   Cause = 3;
 # the connection was lost, or the peer gave up on the response
 pub val READ: Cause = 4;
-# the response was not one the codec accepts, or was cut short
+# the response was not one the codec accepts, or was cut short, or a proxy answered
+# with something else than one
 pub val PROTOCOL: Cause = 5;
 # the response was larger than the request's limit, or a whole one than the
 # response buffer
@@ -22,10 +25,10 @@ pub val TOO_LARGE: Cause = 6;
 pub val TIMEOUT: Cause = 7;
 # an https request on a client with no anchors to verify it against
 pub val TRUST: Cause = 9;
-# the TLS handshake failed for a reason other than the peer's certificate
+# the TLS handshake, with the origin or a proxy, failed for a reason other than the peer's certificate
 pub val HANDSHAKE: Cause = 10;
-# the peer's certificate chain did not verify against the anchors, or did not
-# name the host
+# the certificate chain of the origin or a proxy did not verify against the anchors,
+# or did not name the host
 pub val UNTRUSTED: Cause = 11;
 # the request is not one the client sends: a field it owns, an invalid field,
 # a body on a get, or a head longer than the request buffer holds, which the url
@@ -39,3 +42,5 @@ pub val VERSION: Cause = 14;
 # a redirect led nowhere the client goes: past the request's limit, from https to
 # http, or to what is no http url
 pub val REDIRECT: Cause = 15;
+# the proxy refused to open a way to the origin
+pub val PROXY: Cause = 16;

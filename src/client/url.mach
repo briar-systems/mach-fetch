@@ -160,6 +160,12 @@ pub fun same_origin(a: Target, b: Target) bool {
     ret true;
 }
 
+# the scheme of a target, as `http` or `https`
+pub fun scheme_of(target: Target) view.View {
+    if (target.secure) { ret view.view("https", 5); }
+    ret view.view("http", 4);
+}
+
 # a url as it is put together
 # ---
 # data:     where it goes

@@ -50,6 +50,8 @@ pub val PARSE_LIMIT:      Parse = 4;
 #               that let someone in are left out
 # emptied:      the content the caller had for it is not sent, so the fields that
 #               describe it are left out
+# proxied:      it is written for a proxy, which is told the whole url
+# credentials:  what lets the client use that proxy, empty for nothing
 pub rec Message {
     method:       method.Kind;
     target:       url.Target;
@@ -59,6 +61,8 @@ pub rec Message {
     user_agent:   view.View;
     estranged:    bool;
     emptied:      bool;
+    proxied:      bool;
+    credentials:  view.View;
 }
 
 fun digit(c: u8) bool {
@@ -74,13 +78,15 @@ fun named(item: *field.Field, name: str, length: usize) bool {
     ret field.name_equal(item.name, view.view(name, length));
 }
 
-# the fields framing depends on belong to the client
+# the fields framing depends on belong to the client, and what a proxy is told is the
+# client's too, which knows when there is one
 fun reserved(item: *field.Field) bool {
     ret named(item, field.HOST, 4) || named(item, field.CONTENT_LENGTH, 14)
         || named(item, field.TRANSFER_ENCODING, 17)
         || named(item, field.CONNECTION, 10) || named(item, field.TE, 2)
         || named(item, field.UPGRADE, 7) || named(item, field.TRAILER, 7)
-        || named(item, "keep-alive", 10) || named(item, "proxy-connection", 16);
+        || named(item, "keep-alive", 10) || named(item, "proxy-connection", 16)
+        || named(item, field.PROXY_AUTHORIZATION, 19);
 }
 
 # every caller field is a valid name and value and none is one the client
@@ -98,8 +104,7 @@ pub fun valid_headers(headers: *field.Field, count: usize) bool {
 
 # whether a field is only for the origin the caller wrote it for
 fun private(item: *field.Field) bool {
-    ret item.sensitive || named(item, field.AUTHORIZATION, 13) || named(item, field.COOKIE, 6)
-        || named(item, field.PROXY_AUTHORIZATION, 19);
+    ret item.sensitive || named(item, field.AUTHORIZATION, 13) || named(item, field.COOKIE, 6);
 }
 
 # whether a field is about the content (rfc 9110 section 8)
@@ -140,11 +145,13 @@ pub val NO_LIMIT: u64 = 0xffffffffffffffff;
 # reusable: the connection may carry another exchange: the message ended by
 #           delimiting itself, nothing came behind it, and neither side closed
 #           or asked to
+# behind:   how many bytes came after its end, once it has ended
 pub rec Parsed {
     status:   status.Status;
     fields:   *field.Fields;
     body:     view.View;
     reusable: bool;
+    behind:   usize;
 }
 
 # a response being read as its bytes arrive
@@ -261,6 +268,7 @@ fun decode(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Parse 
         }
         if (f.status == parser.PARSE_MESSAGE) {
             if (!interim(r)) {
+                output.behind   = len - at;
                 output.reusable = delimited(r) && at == len && !eof;
                 ret PARSE_OK;
             }
@@ -275,6 +283,7 @@ fun decode(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Parse 
     # a body framed by the close ends here, and any other was cut short
     val last: parser.Feed = parser.finish_eof(?r.parser, true);
     if (last.status != parser.PARSE_MESSAGE) { ret PARSE_INVALID; }
+    output.behind   = 0;
     output.reusable = false;
 
     ret PARSE_OK;
@@ -323,8 +332,8 @@ pub rec Section {
     length:   [24]u8;
 }
 
-# gather a request's fields. the client writes host, content-length and, unless
-# the caller gave one, user-agent
+# gather a request's fields. the client writes host, content-length, what a proxy is
+# told and, unless the caller gave one, user-agent
 # ---
 # output:  the fields
 # message: the request
@@ -336,7 +345,7 @@ pub fun compose(output: *Section, message: *Message) bool {
     if (!valid_headers(message.headers, message.header_count))                { ret false; }
     if (message.body.len != 0 && message.body.data == nil)                    { ret false; }
     if (message.body.len != 0 && (kind == method.GET || kind == method.HEAD)) { ret false; }
-    if (message.header_count + 3 > MAX_FIELDS)                                { ret false; }
+    if (message.header_count + 4 > MAX_FIELDS)                                { ret false; }
 
     # host, with the port when it is not the scheme's own
     output.host_len = url.authority(goes.host, goes.port, !url.usual_port(goes), ?output.host[0]);
@@ -349,6 +358,7 @@ pub fun compose(output: *Section, message: *Message) bool {
         && !supplies(message.headers, message.header_count, field.USER_AGENT, 10)) {
         ok = ok && add(?output.fields, field.USER_AGENT, message.user_agent);
     }
+    if (message.proxied) { ok = ok && add_credentials(?output.fields, message.credentials); }
     var i: usize = 0;
     for (i < message.header_count) {
         val item: *field.Field = ?message.headers[i];
@@ -380,10 +390,8 @@ fun pseudo(name: str, value: view.View) field.Field {
 # output:  room for STREAM_FIELDS, which point into the section
 # ret:     how many were written
 pub fun stream_head(section: *Section, message: *Message, output: *field.Field) usize {
-    var scheme: view.View = view.view("http", 4);
-    if (message.target.secure) { scheme = view.view("https", 5); }
     output[0] = pseudo(":method", method.from_kind(message.method).token);
-    output[1] = pseudo(":scheme", scheme);
+    output[1] = pseudo(":scheme", url.scheme_of(message.target));
     output[2] = pseudo(":authority", view.view(?section.host[0], section.host_len));
     output[3] = pseudo(":path", message.target.path);
 
@@ -417,14 +425,27 @@ pub fun encode_request(message: *Message, output: *u8, capacity: usize) Encoded 
     var section: Section;
     if (!compose(?section, message)) { ret Encoded{}; }
 
-    # the request target is the url's path and query, in origin form
+    # the request target is the url's path and query, and all of the url for a proxy
     val path:     view.View = message.target.path;
     val body:     view.View = message.body;
     var query_at: usize     = 0;
     for (query_at < path.len && path.data[query_at] != '?') { query_at = query_at + 1; }
     var query: view.View = view.view(nil, 0);
     if (query_at < path.len) { query = view.view(?path.data[query_at + 1], path.len - query_at - 1); }
-    val request_target: target.Target = target.origin(path, view.view(path.data, query_at), query);
+    val path_alone:     view.View     = view.view(path.data, query_at);
+    var request_target: target.Target = target.origin(path, path_alone, query);
+    var whole:          [MAX_LINE_BYTES]u8;
+    if (message.proxied) {
+        val scheme:    view.View = url.scheme_of(message.target);
+        val authority: view.View = view.view(?section.host[0], section.host_len);
+        var length:    usize     = 0;
+        if (scheme.len + 3 + authority.len + path.len > MAX_LINE_BYTES) { ret Encoded{}; }
+        length         = join(?whole[0], length, scheme);
+        length         = join(?whole[0], length, view.view("://", 3));
+        length         = join(?whole[0], length, authority);
+        length         = join(?whole[0], length, path);
+        request_target = target.absolute(view.view(?whole[0], length), scheme, authority, path_alone, query);
+    }
 
     var scratch: [MAX_HEAD_BYTES]u8;
     var s:       serializer.Serializer;
@@ -436,6 +457,44 @@ pub fun encode_request(message: *Message, output: *u8, capacity: usize) Encoded 
     if (w.status != serializer.WRITE_DONE && !headed) { ret Encoded{}; }
 
     ret Encoded{length: w.written, body: w.consumed};
+}
+
+# write what a proxy is asked for a way to an origin
+# ---
+# host:        the origin's host
+# port:        its port
+# credentials: what lets the client use the proxy, empty for nothing
+# output:      where it is written
+# capacity:    how many bytes output holds
+# ret:         how long it is, or 0 when it does not fit
+pub fun encode_connect(host: view.View, port: u16, credentials: view.View, output: *u8,
+    capacity: usize) usize {
+    var name:      [url.MAX_AUTHORITY_BYTES]u8;
+    val authority: view.View    = view.view(?name[0], url.authority(host, port, true, ?name[0]));
+    var items:     [2]field.Field;
+    var fields:    field.Fields = field.init(?items[0], 2,
+        field.limits(2, MAX_HEAD_BYTES, MAX_LINE_BYTES, MAX_LINE_BYTES));
+    if (!add(?fields, field.HOST, authority) || !add_credentials(?fields, credentials)) { ret 0; }
+
+    var scratch: [MAX_HEAD_BYTES]u8;
+    var s:       serializer.Serializer;
+    if (!serializer.init_request(?s, h1_message.version_h1(1, 1), method.from_kind(method.CONNECT),
+        target.authority(authority), ?fields, nil, ?scratch[0], MAX_HEAD_BYTES)) { ret 0; }
+    val w: serializer.Write = serializer.write(?s, output, capacity, nil, 0, true);
+    if (w.status != serializer.WRITE_DONE) { ret 0; }
+    ret w.written;
+}
+
+# copy `text` to `at`, and tell where it ends
+fun join(output: *u8, at: usize, text: view.View) usize {
+    memory.raw_copy((?output[at])::ptr, text.data::ptr, text.len);
+    ret at + text.len;
+}
+
+# append what lets the client use a proxy, where it takes anything
+fun add_credentials(fields: *field.Fields, credentials: view.View) bool {
+    ret credentials.len == 0 || field.append(fields, field.Field{name: view.view(field.PROXY_AUTHORIZATION, 19),
+        value: credentials, sensitive: true}) == field.ADD_OK;
 }
 
 # append a field the client writes itself

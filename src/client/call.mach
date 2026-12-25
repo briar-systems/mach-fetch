@@ -69,6 +69,7 @@ pub val NO_STREAM: u64 = 0xffffffffffffffff;
 # lent:          the body held is the caller's until it asks for more
 # version:       the version it is carried over, or ANY before it is
 # alert:         how TLS failed, when that is why it is BROKEN
+# refusal:       the status a proxy refused with, when that is why
 # bound:         a connection has it, and may touch it and its buffers
 # stirred:       something happened to it that its owner has not been told of
 # began_at:      when its connection took it
@@ -103,6 +104,7 @@ pub rec Call {
     lent:          bool;
     version:       version.Version;
     alert:         tls_error.Error;
+    refusal:       u16;
     bound:         bool;
     stirred:       bool;
     began_at:      time.Instant;
@@ -134,6 +136,7 @@ pub fun rewind(call: *Call) {
     call.ended           = false;
     call.version         = version.ANY;
     call.alert           = tls_error.OK;
+    call.refusal         = 0;
     call.stirred         = false;
     call.parsed.status   = 0;
     call.parsed.fields   = nil;

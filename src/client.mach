@@ -52,6 +52,7 @@ use tls_peer: fetch.client.peer;
 use fetch.client.pipe;
 #[testing]
 use fetch.client.proposal;
+use fetch.client.proxy;
 use fetch.client.redirect;
 use fetch.client.retry;
 use urls: fetch.client.url;
@@ -69,7 +70,9 @@ use std.allocator.page;
 #[testing]
 use std.chrono.monotonic;
 use std.chrono.time;
-use io_error:   std.io.error;
+use io_error: std.io.error;
+#[testing]
+use std.io.lifecycle;
 use io_route:   std.io.route;
 use io_runtime: std.io.runtime;
 use std.io.wake;
@@ -95,7 +98,9 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
 use std.types.view;
-use tls_error: tls.error;
+use tls_error:     tls.error;
+#[testing]
+use tls_transport: tls.transport;
 
 # how names become addresses, see `literal_addresses` and `system_addresses`
 fwd fetch.client.connection.Addresses;
@@ -166,6 +171,7 @@ pub val CAUSE_REQUEST:   Cause = causes.REQUEST;
 pub val CAUSE_CAPACITY:  Cause = causes.CAPACITY;
 pub val CAUSE_VERSION:   Cause = causes.VERSION;
 pub val CAUSE_REDIRECT:  Cause = causes.REDIRECT;
+pub val CAUSE_PROXY:     Cause = causes.PROXY;
 
 # one request. every view, and the headers, stay alive and unchanged until the
 # exchange carrying it completes. the client writes host, content-length and
@@ -321,6 +327,7 @@ rec Route {
 # shared:      what its connections are made of
 # connections: all of them
 # user_agent:  sent for a request that carries none
+# proxies:     what requests go through
 # routes:      the hosts with a place of their own
 # route_count: how many
 # alarm:       wakes the plane when a request that waits may go
@@ -330,6 +337,7 @@ pub rec Client {
     shared:      connection.Shared;
     connections: *connection.Connection;
     user_agent:  view.View;
+    proxies:     proxy.Proxies;
     routes:      [MAX_ROUTES]Route;
     route_count: usize;
     alarm:       alarm.Alarm;
@@ -464,6 +472,7 @@ pub fun make(client: *Client, addresses: Addresses) bool {
     origins.clear(?client.shared.known);
     client.connections = nil;
     client.user_agent  = view.view(USER_AGENT, str_len(USER_AGENT));
+    client.proxies     = proxy.none();
     client.route_count = 0;
     alarm.make(?client.alarm, nil, (client)::ptr, rung);
     client.attached = false;
@@ -512,6 +521,21 @@ pub fun set_user_agent(client: *Client, value: view.View) bool {
     if (client == nil || !client.live || !field.valid_value(value)) { ret false; }
     client.user_agent = value;
     ret true;
+}
+
+# has requests go through proxies, which the client keeps a copy of. it is set before
+# any request is begun, or once each has been finished. a host with a route is reached
+# as that says, without a proxy
+pub fun set_proxies(client: *Client, proxies: *proxy.Proxies) bool {
+    if (client == nil || !client.live || proxies == nil) { ret false; }
+    client.proxies = @proxies;
+    ret true;
+}
+
+# the proxy that requests for a target go through, or nil for none
+fun proxy_for(client: *Client, target: urls.Target) *proxy.Proxy {
+    if (route_for(client, target.host) != nil) { ret nil; }
+    ret proxy.chosen(?client.proxies, target);
 }
 
 # sends every request for `host` to `origin`, replacing any earlier route
@@ -690,14 +714,22 @@ fun launch(exchange: *Exchange) bool {
     exchange.verdict  = OPEN;
     call.streamed     = exchange.request.streamed;
 
-    # an https peer is reached over tls, and only against anchors the owner
-    # configured. without them it is refused rather than reached unverified
-    val route: *Route = route_for(client, call.message.target.host);
-    if (call.message.target.secure && client.shared.trust == nil
-        && (route == nil || !route.origin.cleartext)) {
+    # an https peer, or a proxy over https, is reached over tls, and only against
+    # anchors the owner configured. without them it is refused rather than reached
+    # unverified
+    val route: *Route       = route_for(client, call.message.target.host);
+    val via:   *proxy.Proxy = proxy_for(client, call.message.target);
+    val tls:   bool         = (call.message.target.secure && (route == nil || !route.origin.cleartext))
+        || (via != nil && via.at.secure);
+    if (tls && client.shared.trust == nil) {
         refuse(exchange, CAUSE_TRUST);
         ret false;
     }
+
+    # a proxy is given an http request whole, and only the way to an https origin
+    call.message.proxied     = via != nil && !call.message.target.secure;
+    call.message.credentials = view.view(nil, 0);
+    if (call.message.proxied) { call.message.credentials = proxy.authorization_of(via); }
 
     # the url that a redirect led to stands at the end of the request's storage
     var room: usize = exchange.request_capacity;
@@ -743,7 +775,7 @@ fun reap(client: *Client) {
 # stands for
 fun quic_port(client: *Client, plan: *connection.Plan, target: urls.Target,
     now: time.Instant) u16 {
-    if (!plan.secured || (plan.asked != version.ANY && plan.asked != version.HTTP3)) { ret 0; }
+    if (!plan.secured || plan.via.set || (plan.asked != version.ANY && plan.asked != version.HTTP3)) { ret 0; }
     val said: u16 = origins.speaks_quic(?client.shared.known, target, now);
     if (said != 0 && !plan.routed)                          { ret said; }
     if (said != target.port && plan.asked != version.HTTP3) { ret 0; }
@@ -759,12 +791,14 @@ fun connect(exchange: *Exchange, now: time.Instant) bool {
     val client: *Client         = exchange.client;
     val call:   *calls.Call     = ?exchange.call;
     val asked:  version.Version = exchange.request.version;
+    val target: urls.Target     = call.message.target;
+    val via:    *proxy.Proxy    = proxy_for(client, target);
     exchange.attempts = exchange.attempts + 1;
     maintain(client, now);
 
     var value: *connection.Connection = client.connections;
     for (value != nil) {
-        if (value.state == connection.OPEN && origins.is(?value.plan.origin, call.message.target)
+        if (value.state == connection.OPEN && connection.leads_to(value, target, via)
             && (asked == version.ANY || value.speaks == asked)
             && join(exchange, value, now)) { ret true; }
         value = value.next;
@@ -773,11 +807,11 @@ fun connect(exchange: *Exchange, now: time.Instant) bool {
     # an origin that takes one exchange on each connection is worth no waiting for,
     # unless the connection may turn out to take many
     var speaks: version.Version = asked;
-    if (asked == version.ANY) { speaks = origins.speaks(?client.shared.known, call.message.target, now); }
+    if (asked == version.ANY) { speaks = origins.speaks(?client.shared.known, target, now); }
     value = client.connections;
     for (value != nil) {
         if (connection.opening(value) && value.plan.asked == asked
-            && origins.is(?value.plan.origin, call.message.target)
+            && connection.leads_to(value, target, via)
             && (speaks != version.HTTP11 || value.plan.quic != 0 || value.calls.count == 0)) {
             ret join(exchange, value, now);
         }
@@ -785,17 +819,18 @@ fun connect(exchange: *Exchange, now: time.Instant) bool {
     }
 
     var plan: connection.Plan;
-    origins.key(?plan.origin, call.message.target);
+    origins.key(?plan.origin, target);
+    if (via != nil) { plan.via = @via; }
     plan.asked   = asked;
-    plan.secured = call.message.target.secure;
+    plan.secured = target.secure;
     plan.routed  = false;
-    val route: *Route = route_for(client, call.message.target.host);
+    val route: *Route = route_for(client, target.host);
     if (route != nil) {
         plan.routed   = true;
         plan.endpoint = route.origin.endpoint;
         plan.secured  = plan.secured && !route.origin.cleartext;
     }
-    plan.quic = quic_port(client, ?plan, call.message.target, now);
+    plan.quic = quic_port(client, ?plan, target, now);
     value     = connection.open(?client.shared, ?plan, now);
     if (value == nil) { ret false; }
     value.next         = client.connections;
@@ -819,7 +854,8 @@ fun harmless(exchange: *Exchange) bool {
     if (call.answered)    { ret false; }
     if (call.unprocessed) { ret true; }
 
-    # the peer never had any of it
+    # the peer never had any of it, and a proxy that says 5xx could not reach it now
+    if (call.cause == CAUSE_PROXY)                                                                   { ret call.refusal >= 500; }
     if (call.cause == CAUSE_ADDRESS || call.cause == CAUSE_CONNECT || call.cause == CAUSE_HANDSHAKE) { ret true; }
     ret exchange.replayable && (call.cause == CAUSE_WRITE || call.cause == CAUSE_READ);
 }
@@ -1038,9 +1074,10 @@ pub fun stage(exchange: *Exchange) Stage {
     if (state == calls.BROKEN)   { ret BROKEN; }
 
     # what it waits for is its connection
-    if (!exchange.call.bound)                                { ret RESOLVING; }
-    if (exchange.connection.state == connection.CONNECTING)  { ret CONNECTING; }
-    if (exchange.connection.state == connection.HANDSHAKING) { ret HANDSHAKING; }
+    if (!exchange.call.bound) { ret RESOLVING; }
+    val opening: connection.State = exchange.connection.state;
+    if (opening == connection.CONNECTING || opening == connection.TUNNELLING) { ret CONNECTING; }
+    if (opening == connection.ENTERING || opening == connection.HANDSHAKING)  { ret HANDSHAKING; }
     ret RESOLVING;
 }
 
@@ -1053,6 +1090,13 @@ pub fun cause(exchange: *Exchange) Cause {
 pub fun tls_failure(exchange: *Exchange) tls_error.Error {
     if (exchange == nil) { ret tls_error.OK; }
     ret exchange.call.alert;
+}
+
+# the status that a proxy refused with, behind a CAUSE_PROXY failure. it is 407 when
+# the proxy wants credentials, or others than it was given
+pub fun proxy_status(exchange: *Exchange) status.Status {
+    if (exchange == nil) { ret 0; }
+    ret exchange.call.refusal::status.Status;
 }
 
 # the response, once `poll` reports OK. valid only while the exchange holds it,
@@ -1804,6 +1848,7 @@ rec Duplex {
     fixture: Fixture;
     peer:    Peer;
     secure:  bool;
+    adapter: tls_transport.TcpAdapter;
     tls:     origination.Handle;
 }
 
@@ -1849,6 +1894,10 @@ fun duplex_settle(d: *Duplex, lane: origination.Lane) bool {
     ret false;
 }
 
+# whoever settles the peer's side polls it
+#[testing]
+fun duplex_landed(owner: ptr) {}
+
 # accepts the client's connection on the fixture's own driver, which drives the
 # peer's side of TLS beside the client's, and completes the handshake
 #[testing]
@@ -1863,8 +1912,9 @@ fun duplex_secure(d: *Duplex) bool {
     d.peer.stream   = adopted.ok;
     d.peer.live     = true;
     d.peer.accepted = d.peer.accepted + 1;
-    ret tls_peer.serve(?d.tls, ?d.fixture.driver, ?d.peer.stream,
-        proposal.Offer{http11: true})
+    var lower: tls_transport.Transport;
+    ret tls_transport.make_tcp(?lower, ?d.adapter, ?d.fixture.driver, ?d.peer.stream, lifecycle.ABORTIVE)
+        && tls_peer.serve(?d.tls, ?lower, proposal.Offer{http11: true}, (d)::ptr, duplex_landed)
         && duplex_settle(d, origination.WRITING);
 }
 

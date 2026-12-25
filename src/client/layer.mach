@@ -1,0 +1,198 @@
+# one TLS session as what another travels over
+#
+# TLS to an origin through a proxy that is itself reached over TLS is one session
+# inside another. the inner one submits its records as it would to a socket, and gets
+# its completions from the same runtime: a layer holds an operation there for each
+# read and write, has the outer session carry it out, and ends it with what that came
+# to.
+#
+# whoever owns the outer session calls `advance` when something of it may have landed.
+
+use fetch.client.origination;
+use io_error:   std.io.error;
+use io_runtime: std.io.runtime;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use tls_error:     tls.error;
+use tls_transport: tls.transport;
+
+# an operation of the inner session that the outer one carries out
+# ---
+# token:     names it to the runtime
+# live:      it has not ended
+# cancelled: the runtime wants it ended, whatever it comes to
+rec Carried {
+    token:     io_runtime.Token;
+    live:      bool;
+    cancelled: bool;
+}
+
+# ---
+# runtime: where the operations are held
+# source:  names the layer to the runtime, while `made`
+# under:   the outer session
+# carried: what it carries out in each of its lanes
+pub rec Layer {
+    runtime: *io_runtime.Runtime;
+    source:  io_runtime.SourceToken;
+    made:    bool;
+    under:   origination.Handle;
+    carried: [2]Carried;
+}
+
+pub fun no_layer() Layer {
+    ret Layer{under: origination.no_handle()};
+}
+
+# puts a layer on an established session. it stays where it is made until `end`
+# ---
+# layer:   the layer
+# runtime: the runtime the session's own completions come from
+# under:   the session, which nothing else reads or writes from here on
+# output:  what the inner session is given to travel over
+# ret:     false when the runtime has no place for it
+pub fun make(layer: *Layer, runtime: *io_runtime.Runtime, under: origination.Handle,
+    output: *tls_transport.Transport) bool {
+    @layer        = no_layer();
+    layer.runtime = runtime;
+    layer.under   = under;
+    val registered: res[io_runtime.SourceToken, io_error.Error] = io_runtime.register_source(runtime,
+        (layer)::ptr, dispatch, cancel_carried, released);
+    if (sel registered.err) { ret false; }
+    layer.source = registered.ok;
+    layer.made   = true;
+
+    output.runtime         = runtime;
+    output.context         = (layer)::ptr;
+    output.context_size    = $size_of(Layer);
+    output.aliases_state   = aliases;
+    output.submit_read     = submit_read;
+    output.submit_write    = submit_write;
+    output.submit_shutdown = refuse;
+    output.submit_close    = refuse;
+    output.submit_abort    = refuse;
+    ret true;
+}
+
+# takes the layer off, once the inner session is gone
+# ---
+# ret: false while an operation is still to end
+pub fun end(layer: *Layer) bool {
+    if (!layer.made) { ret true; }
+    val gone: err[io_error.Error] = io_runtime.unregister_source(layer.runtime, layer.source);
+    if (sel gone.err) { ret false; }
+    layer.made = false;
+    ret true;
+}
+
+# ends the operations that the outer session has finished
+pub fun advance(layer: *Layer) {
+    if (!layer.made) { ret; }
+    settle(layer, origination.READING);
+    settle(layer, origination.WRITING);
+}
+
+fun settle(layer: *Layer, lane: origination.Lane) {
+    val carried: *Carried = ?layer.carried[lane];
+    if (!carried.live) { ret; }
+    val status: origination.Status = origination.poll(layer.under, lane);
+    if (status == origination.PENDING) { ret; }
+    carried.live = false;
+
+    # the outer session ending, however it does, is the end of what the inner one
+    # reads, and whether that was cut short is for the inner one to tell
+    val bytes:  usize           = origination.transferred(layer.under, lane);
+    val reason: tls_error.Error = origination.failure(layer.under, lane);
+    val ended:  bool            = lane == origination.READING && bytes == 0
+        && (status == origination.OK || reason == tls_error.CLOSED);
+    if (carried.cancelled)                               { io_runtime.complete_cancellation_transfer(layer.runtime, carried.token, bytes, 0, ended); }
+    or (status == origination.OK || bytes != 0 || ended) { io_runtime.complete(layer.runtime, carried.token, bytes, 0, ended); }
+    or                                                   { io_runtime.fail(layer.runtime, carried.token, broken(lane)); }
+}
+
+fun broken(lane: origination.Lane) io_error.Error {
+    if (lane == origination.READING) { ret io_error.make(io_error.RESET, io_error.OP_READ); }
+    ret io_error.make(io_error.RESET, io_error.OP_WRITE);
+}
+
+# holds an operation at the runtime and has the outer session begin on it. one that
+# session refuses fails as any other does, through its completion
+fun submit(layer: *Layer, lane: origination.Lane, scope: *cancel.Scope, buffer: *u8,
+    length: usize, context: usize) res[io_runtime.Token, io_error.Error] {
+    val carried: *Carried = ?layer.carried[lane];
+    if (carried.live) { ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.BUSY, io_error.OP_SUBMIT)}; }
+    var kind: io_runtime.Kind = io_runtime.WRITE;
+    if (lane == origination.READING) { kind = io_runtime.READ; }
+    val held: res[io_runtime.Token, io_error.Error] = io_runtime.submit_scoped_owned(layer.runtime,
+        layer.source, scope, io_runtime.Operation{kind: kind, buffer: buffer, length: length,
+        context: context});
+    if (sel held.err) { ret held; }
+
+    var begun: origination.Status = origination.FAILED;
+    if (lane == origination.READING) { begun = origination.start_read(layer.under, buffer, length); }
+    or                               { begun = origination.start_write(layer.under, buffer, length); }
+    if (begun != origination.PENDING) {
+        io_runtime.fail(layer.runtime, held.ok, broken(lane));
+        ret held;
+    }
+    @carried = Carried{token: held.ok, live: true};
+
+    # what it reads may have arrived already
+    settle(layer, lane);
+    ret held;
+}
+
+fun submit_read(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
+    token_context: usize) res[io_runtime.Token, io_error.Error] {
+    ret submit(context::*Layer, origination.READING, scope, buffer, length, token_context);
+}
+
+fun submit_write(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
+    token_context: usize) res[io_runtime.Token, io_error.Error] {
+    ret submit(context::*Layer, origination.WRITING, scope, buffer, length, token_context);
+}
+
+# the outer session is ended by whoever owns it, and never by the inner one
+fun refuse(context: ptr, scope: *cancel.Scope,
+    token_context: usize) res[io_runtime.Token, io_error.Error] {
+    ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.UNSUPPORTED, io_error.OP_SHUTDOWN)};
+}
+
+fun aliases(context: ptr, data: *u8, len: usize) bool {
+    val layer: *Layer = context::*Layer;
+    val start: usize  = (data)::usize;
+    val own:   usize  = (layer)::usize;
+    ret (start < own + $size_of(Layer) && own < start + len)
+        || io_runtime.aliases(layer.runtime, data, len);
+}
+
+# it has no native events
+fun dispatch(context: ptr, native: u64, events: u32, status: i64, flags: u64) bool {
+    ret false;
+}
+
+# an operation is cancelled in the outer session, and ends when that is through with
+# its memory
+fun cancel_carried(context: ptr, token: io_runtime.Token, failure: io_error.Error) i64 {
+    val layer: *Layer           = context::*Layer;
+    var lane:  origination.Lane = origination.READING;
+    for (lane <= origination.WRITING) {
+        val carried: *Carried = ?layer.carried[lane];
+        if (carried.live && carried.token.index == token.index
+            && carried.token.generation == token.generation) {
+            carried.cancelled = true;
+            origination.cancel_lane(layer.under, lane);
+            settle(layer, lane);
+            ret io_runtime.CANCELLATION_PENDING;
+        }
+        lane = lane + 1;
+    }
+    ret 0;
+}
+
+fun released(context: ptr, completion: *io_runtime.Completion) {}
