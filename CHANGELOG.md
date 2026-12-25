@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-25
+
+The first published release since 0.4.1. The changes of 0.5.0, 0.6.0 and 0.6.1 are in it.
+
+### Fixed
+
+- On Windows a connection that fails as it is begun, such as one to an IPv6 address where there is no IPv6, fails at once. It took until the exchange timed out, or until the next address had its turn. Needs mach-std 11.12.1. #42
+
 ## [0.6.1] - 2026-12-25
 
 ### Added
