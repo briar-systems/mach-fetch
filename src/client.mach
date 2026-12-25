@@ -2704,6 +2704,22 @@ fun serve_events(argument: *u8) {
     got = tcp.stream_read(?peer.stream, ?received[0], 1024);
 }
 
+# a loop opens in memory that was used before, as an allocator hands it out
+test open_loop__reused_memory {
+    var pages: A.Allocator;
+    page.make(?pages);
+    val made: res[*Loop, A.Error] = A.allocate[Loop](?pages, 1);
+    if (sel made.err) { ret 1; }
+    val loop: *Loop = made.ok;
+    memory.raw_fill(loop::ptr, 0xa5, $size_of(Loop));
+    if (!open_loop(loop, nil) || turn(loop, 0)) { ret 2; }
+    var tries: usize = 0;
+    for (close_loop(loop) == PENDING && tries < 256) { tries = tries + 1; }
+    if (loop.live || tries == 256) { ret 3; }
+    A.deallocate[Loop](?pages, loop, 1);
+    ret 0;
+}
+
 test fetch_body__waits_for_each_piece {
     var peer: Peer;
     var loop: Loop;
