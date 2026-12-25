@@ -15,7 +15,6 @@ use fetch.client.cause;
 use fetch.client.version;
 use fetch.client.wire;
 use http.core.field;
-use http.core.method;
 use std.chrono.time;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -43,16 +42,11 @@ pub val BROKEN:   State = 6;
 pub val NO_STREAM: u64 = 0xffffffffffffffff;
 
 # ---
-# method:        the request's method
-# target:        where it goes
-# headers:       the caller's fields
-# header_count:  how many
-# body:          the content, empty for none
-# user_agent:    the client's own
+# message:       the request
 # encoded:       the request as http/1.1 writes it, which every request is
 #                checked by, whatever carries it
 # encoded_len:   how many bytes that is
-# encoded_body:  how many of them are body. the rest of it goes from `body`
+# encoded_body:  how many of them are body. the rest of it goes from the message
 # buffer:        where the body goes, behind the bytes held at its front
 # capacity:      how many bytes it holds
 # items:         storage for the response's fields
@@ -82,12 +76,7 @@ pub val NO_STREAM: u64 = 0xffffffffffffffff;
 # next:          its neighbours among the calls of its connection
 # prev:          see `next`
 pub rec Call {
-    method:       method.Kind;
-    target:       wire.Target;
-    headers:      *field.Field;
-    header_count: usize;
-    body:         view.View;
-    user_agent:   view.View;
+    message:      wire.Message;
     encoded:      *u8;
     encoded_len:  usize;
     encoded_body: usize;

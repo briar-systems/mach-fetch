@@ -9,8 +9,8 @@
 # only met less well until it is learned again.
 
 use fetch.client.alternative;
+use fetch.client.url;
 use fetch.client.version;
-use fetch.client.wire;
 use fetch.clock;
 use std.chrono.time;
 use std.memory;
@@ -39,13 +39,13 @@ val BROKEN_NS: u64 = 300000000000;
 # port:     the port
 # secure:   the scheme is https
 pub rec Key {
-    host:     [wire.MAX_HOST_BYTES]u8;
+    host:     [url.MAX_HOST_BYTES]u8;
     host_len: usize;
     port:     u16;
     secure:   bool;
 }
 
-pub fun key(output: *Key, target: wire.Target) {
+pub fun key(output: *Key, target: url.Target) {
     memory.raw_copy((?output.host[0])::ptr, target.host.data::ptr, target.host.len);
     output.host_len = target.host.len;
     output.port     = target.port;
@@ -68,7 +68,7 @@ pub fun same_host(stored: *u8, stored_len: usize, host: view.View) bool {
 }
 
 # whether `target` is at this origin
-pub fun is(origin: *Key, target: wire.Target) bool {
+pub fun is(origin: *Key, target: url.Target) bool {
     ret origin.port == target.port && origin.secure == target.secure
         && same_host(?origin.host[0], origin.host_len, target.host);
 }
@@ -149,7 +149,7 @@ fun claim(table: *Table, origin: *Key) *Known {
 }
 
 # what an origin speaks, as far as is known
-pub fun speaks(table: *Table, target: wire.Target, now: time.Instant) version.Version {
+pub fun speaks(table: *Table, target: url.Target, now: time.Instant) version.Version {
     val known: *Known = find(table, target.host, target.port, target.secure);
     if (known == nil || clock.between_ns(known.learned, now) >= KNOWN_NS) { ret version.ANY; }
     table.uses = table.uses + 1;
@@ -167,7 +167,7 @@ pub fun learn(table: *Table, origin: *Key, what: version.Version, now: time.Inst
 
 # the port where an origin speaks http/3, or zero when it does not say so or it
 # did not work there lately
-pub fun speaks_quic(table: *Table, target: wire.Target, now: time.Instant) u16 {
+pub fun speaks_quic(table: *Table, target: url.Target, now: time.Instant) u16 {
     val known: *Known = find(table, target.host, target.port, target.secure);
     if (known == nil || known.quic == 0 || !time.instant_before(now, known.quic_until)
         || (known.broken && time.instant_before(now, known.broken_until))) { ret 0; }
@@ -191,14 +191,14 @@ pub fun break_quic(table: *Table, origin: *Key, now: time.Instant) {
 }
 
 #[testing]
-fun at(text: str) wire.Target {
-    var target: wire.Target;
-    wire.split_url(view.view(text, str_len(text)), ?target);
+fun at(text: str) url.Target {
+    var target: url.Target;
+    url.split(view.view(text, str_len(text)), ?target);
     ret target;
 }
 
 #[testing]
-fun learn_at(table: *Table, target: wire.Target, what: version.Version, now: time.Instant) {
+fun learn_at(table: *Table, target: url.Target, what: version.Version, now: time.Instant) {
     var origin: Key;
     key(?origin, target);
     learn(table, ?origin, what, now);
@@ -221,7 +221,7 @@ test speaks__until_it_is_too_old {
 test speaks_quic__while_it_is_said_and_works {
     var table:  Table;
     var origin: Key;
-    val target: wire.Target             = at("https://a.test/");
+    val target: url.Target              = at("https://a.test/");
     val began:  time.Instant            = time.Instant{sec: 100, nsec: 0};
     val hour:   alternative.Alternative = alternative.Alternative{said: true, port: 444, seconds: 3600};
     clear(?table);
@@ -250,15 +250,15 @@ test speaks_quic__while_it_is_said_and_works {
 test learn__forgets_the_origin_unused_longest {
     var table: Table;
     val now:   time.Instant = time.Instant{sec: 100, nsec: 0};
-    var url:   [16]u8       = "https://a0.test/";
+    var text:  [16]u8       = "https://a0.test/";
     clear(?table);
     learn_at(?table, at("https://kept.test/"), version.HTTP2, now);
     var i: usize = 0;
     for (i < MAX_KNOWN) {
-        url[8] = 'a' + (i % 10)::u8;
-        url[9] = '0' + (i / 10)::u8;
-        var target: wire.Target;
-        wire.split_url(view.view(?url[0], 16), ?target);
+        text[8] = 'a' + (i % 10)::u8;
+        text[9] = '0' + (i / 10)::u8;
+        var target: url.Target;
+        url.split(view.view(?text[0], 16), ?target);
         learn_at(?table, target, version.HTTP11, now);
         if (speaks(?table, at("https://kept.test/"), now) != version.HTTP2) { ret 1; }
         i = i + 1;

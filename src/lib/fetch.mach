@@ -11,10 +11,14 @@
 #[testing]
 use fetch.test.h2;
 #[testing]
+use fetch.test.policy;
+#[testing]
 use std.runtime;
 use std.types.string.str;
 
 fwd fetch.client;
+fwd fetch.client.redirect;
+fwd fetch.client.retry;
 fwd fetch.client.version;
 fwd fetch.clock;
 fwd fetch.events;

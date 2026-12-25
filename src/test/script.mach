@@ -1,0 +1,235 @@
+# an http/1.1 server that answers from a script, and a client to ask it
+#
+# the server is a thread. each request it reads, on whichever connection, gets the
+# next reply, and what was asked is kept for the test to look at. it ends with its
+# script.
+
+#[testing]
+use fetch.client;
+#[testing]
+use http.core.field;
+#[testing]
+use http.core.method;
+#[testing]
+use io_error: std.io.error;
+#[testing]
+use std.net.ip;
+#[testing]
+use std.net.tcp;
+#[testing]
+use std.sync.thread;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
+#[testing]
+use std.types.result.res;
+#[testing]
+use std.types.size.usize;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_len;
+#[testing]
+use std.types.view;
+
+#[testing]
+val MAX_REPLIES: usize = 8;
+#[testing]
+val ASKED_BYTES: usize = 1024;
+
+# ---
+# listener: where it is reached
+# port:     the same
+# other:    the port that `@` stands for in a reply
+# replies:  what it says, in order. an empty one closes the connection instead, and
+#           so does one that says it will
+# count:    how many
+# asked:    each request as it arrived
+# lengths:  how long each is
+# served:   how many arrived
+# accepted: how many connections did
+#[testing]
+pub rec Server {
+    listener: tcp.Listener;
+    port:     u16;
+    other:    u16;
+    replies:  [MAX_REPLIES]str;
+    count:    usize;
+    asked:    [MAX_REPLIES][ASKED_BYTES]u8;
+    lengths:  [MAX_REPLIES]usize;
+    served:   usize;
+    accepted: usize;
+    worker:   thread.Thread;
+}
+
+#[testing]
+pub fun listen(server: *Server) bool {
+    @server = Server{};
+    val listening: res[tcp.Listener, io_error.Error] = tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
+    if (sel listening.err) { ret false; }
+    server.listener = listening.ok;
+    val bound: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?server.listener);
+    if (sel bound.err) { ret false; }
+    server.port = bound.ok.port;
+    ret true;
+}
+
+#[testing]
+pub fun then(server: *Server, reply: str) {
+    server.replies[server.count] = reply;
+    server.count                 = server.count + 1;
+}
+
+#[testing]
+pub fun start(server: *Server) bool {
+    val spawned: thread.Operation = thread.spawn_with(serve, (server)::*u8, ?server.worker);
+    ret sel spawned.ok;
+}
+
+# wait for the script to end
+#[testing]
+pub fun end(server: *Server) {
+    thread.join(?server.worker);
+}
+
+# whether what was asked at `index` has `text` in it
+#[testing]
+pub fun heard(server: *Server, index: usize, text: str) bool {
+    val length: usize = str_len(text);
+    var at:     usize = 0;
+    for (index < server.served && at + length <= server.lengths[index]) {
+        if (view.view_eq_str(view.view(?server.asked[index][at], length), text)) { ret true; }
+        at = at + 1;
+    }
+    ret false;
+}
+
+#[testing]
+fun put_port(output: *u8, port: u16) usize {
+    var divisor: usize = 10000;
+    var at:      usize = 0;
+    for (divisor != 0) {
+        if (port::usize >= divisor) {
+            output[at] = '0' + (port::usize / divisor % 10)::u8;
+            at         = at + 1;
+        }
+        divisor = divisor / 10;
+    }
+    ret at;
+}
+
+# `text` with the port for each `@`
+#[testing]
+fun write_text(output: *u8, text: str, port: u16) usize {
+    var at: usize = 0;
+    var i:  usize = 0;
+    for (text[i] != 0) {
+        if (text[i] == '@') { at = at + put_port(?output[at], port); }
+        or {
+            output[at] = text[i];
+            at         = at + 1;
+        }
+        i = i + 1;
+    }
+    ret at;
+}
+
+# reads one request to the end of its head, and what came with that
+#[testing]
+fun read_request(server: *Server, stream: *tcp.Stream) bool {
+    val index: usize = server.served;
+    var total: usize = 0;
+    for (total < ASKED_BYTES) {
+        val read: res[usize, io_error.Error] = tcp.stream_read(stream, ?server.asked[index][total],
+            ASKED_BYTES - total);
+        if (sel read.err) { ret false; }
+        if (read.ok == 0) { ret false; }
+        total                 = total + read.ok;
+        server.lengths[index] = total;
+        server.served         = index + 1;
+        if (heard(server, index, "\r\n\r\n")) { ret true; }
+        server.served = index;
+    }
+    ret false;
+}
+
+#[testing]
+fun serve(raw: *u8) {
+    val server: *Server = raw::*Server;
+    for (server.served < server.count) {
+        var accepted: res[tcp.Stream, io_error.Error] = tcp.accept(?server.listener);
+        if (sel accepted.err) { ret; }
+        server.accepted = server.accepted + 1;
+        var stream: tcp.Stream = accepted.ok;
+        for (server.served < server.count && read_request(server, ?stream)) {
+            val reply:  str   = server.replies[server.served - 1];
+            var output: [1024]u8;
+            val length: usize = write_text(?output[0], reply, server.other);
+            if (length == 0) { brk; }
+            tcp.stream_write(?stream, ?output[0], length);
+            if (says_close(reply)) { brk; }
+        }
+        tcp.stream_close(?stream);
+    }
+    tcp.listener_close(?server.listener);
+}
+
+#[testing]
+fun says_close(reply: str) bool {
+    val whole: view.View = view.view(reply, str_len(reply));
+    val token: view.View = view.view("connection: close", 17);
+    var at:    usize     = 0;
+    for (at + token.len <= whole.len) {
+        if (view.view_eq(view.view(?whole.data[at], token.len), token)) { ret true; }
+        at = at + 1;
+    }
+    ret false;
+}
+
+# a client with one exchange
+#[testing]
+pub rec Asker {
+    loop:     client.Loop;
+    exchange: client.Exchange;
+    request:  [2048]u8;
+    response: [512]u8;
+    items:    [16]field.Field;
+    url:      [128]u8;
+}
+
+#[testing]
+pub fun open(asker: *Asker) bool {
+    @asker = Asker{};
+    ret client.open_loop(?asker.loop, nil)
+        && client.make_exchange(?asker.exchange, ?asker.request[0], 2048, ?asker.response[0], 512,
+        ?asker.items[0], 16, field.limits(16, 4096, 64, 1024));
+}
+
+# a request for `text`, an url with `port` for each `@`
+#[testing]
+pub fun ask(asker: *Asker, kind: method.Kind, text: str, port: u16) client.Request {
+    var value: client.Request = client.request(kind, view.view(?asker.url[0],
+        write_text(?asker.url[0], text, port)));
+    value.timeout_ns = 5000000000;
+    ret value;
+}
+
+# whether the response is this one
+#[testing]
+pub fun answered(asker: *Asker, status: u16, body: str, text: str, port: u16) bool {
+    val got: client.Response = client.response(?asker.exchange);
+    var url: [128]u8;
+    ret got.status::u16 == status && view.view_eq_str(got.body, body)
+        && view.view_eq(got.url, view.view(?url[0], write_text(?url[0], text, port)));
+}
+
+#[testing]
+pub fun close(asker: *Asker) bool {
+    client.finish(?asker.exchange);
+    var tries: usize = 0;
+    for (client.close_loop(?asker.loop) == client.PENDING && tries < 256) { tries = tries + 1; }
+    ret !asker.loop.live && client.destroy_exchange(?asker.exchange);
+}

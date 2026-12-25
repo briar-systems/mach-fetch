@@ -1,0 +1,119 @@
+# where a response sends a request instead
+#
+# a redirect is followed only when the caller asked for it. the rules here say
+# which responses are one and what is asked where it leads. `fetch.client` goes
+# there.
+
+use fetch.client.url;
+use fetch.client.wire;
+use http.core.field;
+use http.core.method;
+use http.core.status;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str_len;
+use std.types.view;
+
+# what a request does about redirects
+# ---
+# limit:     how many it follows, one more being a failure. none for zero, and a
+#            redirect is then a response as any other
+# downgrade: whether one may lead from https to http
+pub rec Policy {
+    limit:     usize;
+    downgrade: bool;
+}
+
+# redirects are responses as any other
+pub fun none() Policy {
+    ret Policy{};
+}
+
+# up to `limit` redirects are followed, and none from https to http
+pub fun up_to(limit: usize) Policy {
+    ret Policy{limit: limit, downgrade: false};
+}
+
+# where a response leads
+# ---
+# code:   its status
+# fields: its fields
+# ret:    the reference it leads to, empty when it is no redirect
+pub fun location(code: status.Status, fields: *field.Fields) view.View {
+    val nowhere: view.View = view.view(nil, 0);
+    if (code != status.MOVED_PERMANENTLY && code != status.FOUND && code != status.SEE_OTHER
+        && code != status.TEMPORARY_REDIRECT && code != status.PERMANENT_REDIRECT) { ret nowhere; }
+    val found: *field.Field = field.find_first(fields, view.view(field.LOCATION, str_len(field.LOCATION)));
+    if (found == nil) { ret nowhere; }
+    ret found.value;
+}
+
+# make a request the one to send to where a redirect leads. a 303 asks for a GET, as
+# 301 and 302 have come to do for a POST, and 307 and 308 ask for the same again (rfc
+# 9110 section 15.4). what is meant for one origin alone stays behind for good
+# ---
+# message: the request that was redirected
+# code:    the redirect's status
+# target:  where it leads
+pub fun turn(message: *wire.Message, code: status.Status, target: url.Target) {
+    val posted: bool = message.method == method.POST
+        && (code == status.MOVED_PERMANENTLY || code == status.FOUND);
+    if (posted || (code == status.SEE_OTHER && message.method != method.HEAD
+        && message.method != method.GET)) {
+        message.method  = method.GET;
+        message.body    = view.view(nil, 0);
+        message.emptied = true;
+    }
+    if (!url.same_origin(message.target, target)) { message.estranged = true; }
+    message.target = target;
+}
+
+#[testing]
+fun turned(kind: method.Kind, code: status.Status) wire.Message {
+    var message: wire.Message;
+    var target:  url.Target;
+    message.method = kind;
+    message.body   = view.view("hi", 2);
+    url.split(view.view("https://a.test/", 15), ?message.target);
+    url.split(view.view("https://a.test/b", 16), ?target);
+    turn(?message, code, target);
+    ret message;
+}
+
+test turn__the_method_by_status {
+    if (turned(method.POST, status.FOUND).method != method.GET
+        || turned(method.POST, status.MOVED_PERMANENTLY).body.len != 0) { ret 1; }
+    if (turned(method.PUT, status.FOUND).method != method.PUT)       { ret 2; }
+    if (turned(method.PUT, status.SEE_OTHER).method != method.GET)   { ret 3; }
+    if (turned(method.HEAD, status.SEE_OTHER).method != method.HEAD) { ret 4; }
+    val same: wire.Message = turned(method.POST, status.TEMPORARY_REDIRECT);
+    if (same.method != method.POST || same.body.len != 2 || same.emptied)     { ret 5; }
+    if (turned(method.POST, status.PERMANENT_REDIRECT).method != method.POST) { ret 6; }
+}
+
+test turn__another_origin_and_back {
+    var message: wire.Message;
+    var other:   url.Target;
+    var home:    url.Target;
+    message.method = method.GET;
+    url.split(view.view("https://a.test/", 15), ?home);
+    url.split(view.view("https://b.test/", 15), ?other);
+    message.target = home;
+    turn(?message, status.FOUND, home);
+    if (message.estranged) { ret 1; }
+    turn(?message, status.FOUND, other);
+    turn(?message, status.FOUND, home);
+    if (!message.estranged) { ret 2; }
+}
+
+test location__only_of_a_redirect {
+    var items:  [1]field.Field;
+    var fields: field.Fields = field.init(?items[0], 1, field.limits(1, 64, 32, 32));
+    if (location(status.FOUND, ?fields).len != 0) { ret 1; }
+    field.append(?fields, field.Field{name: view.view("location", 8), value: view.view("/b", 2),
+        sensitive: false});
+    if (!view.view_eq_str(location(status.FOUND, ?fields), "/b"))                                 { ret 2; }
+    if (location(status.NOT_MODIFIED, ?fields).len != 0 || location(status.OK, ?fields).len != 0) { ret 3; }
+}

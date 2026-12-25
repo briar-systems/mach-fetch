@@ -29,7 +29,7 @@ use std.types.view;
 
 # begin to send `value`, which nothing has been sent of
 pub fun start(line: *pipe.Pipe, value: *call.Call) {
-    if (!wire.begin(?value.reader, value.method, value.items, value.item_capacity,
+    if (!wire.begin(?value.reader, value.message.method, value.items, value.item_capacity,
         value.limits, value.max_body)) {
         call.fail(value, cause.REQUEST);
         ret;
@@ -39,7 +39,7 @@ pub fun start(line: *pipe.Pipe, value: *call.Call) {
 
 # how many bytes the request is in all
 fun length(value: *call.Call) usize {
-    ret value.encoded_len + value.body.len - value.encoded_body;
+    ret value.encoded_len + value.message.body.len - value.encoded_body;
 }
 
 # the encoded bytes go first, and then what they left of the body
@@ -48,7 +48,7 @@ fun write_rest(line: *pipe.Pipe, value: *call.Call) {
     var from: *u8   = ?value.encoded[value.sent];
     var size: usize = value.encoded_len - value.sent;
     if (value.sent >= value.encoded_len) {
-        from = ?value.body.data[value.encoded_body + value.sent - value.encoded_len];
+        from = ?value.message.body.data[value.encoded_body + value.sent - value.encoded_len];
         size = length(value) - value.sent;
     }
     if (!pipe.write(line, from, size)) {
@@ -117,11 +117,14 @@ fun read(line: *pipe.Pipe, value: *call.Call, landed: pipe.Outcome) {
         ret;
     }
     if (parsed != wire.PARSE_INCOMPLETE) {
-        call.fail(value, cause.PROTOCOL);
+        # what ends before it began was a connection lost, not a response
+        if (!value.answered) { call.fail(value, cause.READ); }
+        or                   { call.fail(value, cause.PROTOCOL); }
         ret;
     }
     if (landed.lost != cause.NONE) {
-        call.fail(value, landed.lost);
+        if (!value.answered) { call.fail(value, cause.READ); }
+        or                   { call.fail(value, landed.lost); }
         ret;
     }
 
@@ -139,16 +142,16 @@ fun read(line: *pipe.Pipe, value: *call.Call, landed: pipe.Outcome) {
 #[testing]
 fun part_way(value: *call.Call, buffer: *[256]u8, items: *[8]field.Field, text: str) bool {
     memory.raw_copy((?buffer[0][0])::ptr, text::ptr, str_len(text));
-    value.buffer        = ?buffer[0][0];
-    value.capacity      = 256;
-    value.items         = ?items[0][0];
-    value.item_capacity = 8;
-    value.limits        = field.limits(8, 1024, 64, 256);
-    value.method        = method.GET;
-    value.max_body      = 256;
+    value.buffer         = ?buffer[0][0];
+    value.capacity       = 256;
+    value.items          = ?items[0][0];
+    value.item_capacity  = 8;
+    value.limits         = field.limits(8, 1024, 64, 256);
+    value.message.method = method.GET;
+    value.max_body       = 256;
     call.clear(value);
     value.state = call.READING;
-    ret wire.begin(?value.reader, value.method, value.items, value.item_capacity,
+    ret wire.begin(?value.reader, value.message.method, value.items, value.item_capacity,
         value.limits, value.max_body);
 }
 

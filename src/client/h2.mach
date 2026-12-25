@@ -360,7 +360,7 @@ fun send(session: *Session, now: time.Instant) {
         }
         val at:    usize           = body_sent(value);
         val offer: engine_h2.Offer = engine_h2.offer_data(?session.engine, id,
-            ?value.body.data[at], value.body.len - at, true, now);
+            ?value.message.body.data[at], value.message.body.len - at, true, now);
         if (offer.status == engine_h2.OFFER_BLOCKED) { ret; }
         if (offer.status == engine_h2.OFFER_ERROR) {
             give_up(session, value, cause.WRITE);
@@ -376,13 +376,12 @@ fun send(session: *Session, now: time.Instant) {
 fun send_head(session: *Session, value: *call.Call, now: time.Instant) {
     var fields: wire.Section;
     var items:  [wire.STREAM_FIELDS]field.Field;
-    if (!wire.compose(?fields, value.method, value.target, value.headers,
-        value.header_count, value.body, value.user_agent)) {
+    if (!wire.compose(?fields, ?value.message)) {
         give_up(session, value, cause.REQUEST);
         ret;
     }
-    val count: usize           = wire.stream_head(?fields, value.method, value.target, ?items[0]);
-    val bare:  bool            = value.body.len == 0;
+    val count: usize           = wire.stream_head(?fields, ?value.message, ?items[0]);
+    val bare:  bool            = value.message.body.len == 0;
     val offer: engine_h2.Offer = engine_h2.send_headers(?session.engine,
         value.stream::u32, ?items[0], count, bare, true);
     if (offer.status == engine_h2.OFFER_BLOCKED) { ret; }

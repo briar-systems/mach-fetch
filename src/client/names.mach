@@ -10,6 +10,7 @@
 # gives up leaves its lookup to finish into the table, where the next exchange
 # for that name finds it.
 
+use fetch.client.url;
 use fetch.clock;
 use A: std.allocator;
 use std.allocator.page;
@@ -34,8 +35,7 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.view;
 
-pub val MAX_ENTRIES:    usize = 8;
-pub val MAX_HOST_BYTES: usize = 253;
+pub val MAX_ENTRIES: usize = 8;
 # how long an answer, and a refusal, stands before the system is asked again
 pub val ANSWER_NS:  u64 = 60000000000;
 pub val REFUSAL_NS: u64 = 5000000000;
@@ -211,7 +211,7 @@ fun submit(names: *Names, entry: *Entry, host: view.View) Status {
 pub fun resolve_host(names: *Names, host: view.View, port: u16,
     output: *ip.Endpoint) Status {
     if (names == nil || !names.live || names.closing || output == nil
-        || host.data == nil || host.len == 0 || host.len > MAX_HOST_BYTES) {
+        || host.data == nil || host.len == 0 || host.len > url.MAX_HOST_BYTES) {
         ret FAILED;
     }
     if (literal(host, port, output)) { ret OK; }
