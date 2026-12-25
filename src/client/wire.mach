@@ -318,7 +318,7 @@ fun refused(e: parser.Error) Parse {
 pub rec Section {
     items:    [MAX_FIELDS]field.Field;
     fields:   field.Fields;
-    host:     [url.MAX_HOST_BYTES + 6]u8;
+    host:     [url.MAX_AUTHORITY_BYTES]u8;
     host_len: usize;
     length:   [24]u8;
 }
@@ -339,14 +339,8 @@ pub fun compose(output: *Section, message: *Message) bool {
     if (message.header_count + 3 > MAX_FIELDS)                                { ret false; }
 
     # host, with the port when it is not the scheme's own
-    output.host_len = goes.host.len;
-    memory.raw_copy((?output.host[0])::ptr, goes.host.data::ptr, output.host_len);
-    if ((goes.secure && goes.port != url.DEFAULT_HTTPS_PORT)
-        || (!goes.secure && goes.port != url.DEFAULT_HTTP_PORT)) {
-        output.host[output.host_len] = ':';
-        output.host_len              = output.host_len + 1
-            + decimal(?output.host[output.host_len + 1], goes.port::usize);
-    }
+    output.host_len = url.authority(goes.host, goes.port, !url.usual_port(goes), ?output.host[0]);
+    if (output.host_len == 0) { ret false; }
 
     output.fields = field.init(?output.items[0], MAX_FIELDS,
         field.limits(MAX_FIELDS, MAX_HEAD_BYTES, MAX_LINE_BYTES, MAX_LINE_BYTES));

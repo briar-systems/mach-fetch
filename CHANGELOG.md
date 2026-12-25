@@ -23,6 +23,10 @@
 - An exchange past its deadline fails with `CAUSE_TIMEOUT` at once, where it waited for its cancelled read to land.
 - http `^0.32.3`, std `^11.11.0` and quic `^0.34.1` are required.
 
+### Fixed
+
+- A url with an IPv6 address, such as `http://[::1]:8080/`, is reached. A target's host is the address without its brackets. #34
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed

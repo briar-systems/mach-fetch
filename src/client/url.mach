@@ -21,7 +21,7 @@ val HTTPS: str = "https://";
 
 # an absolute url reduced to what a connection needs. its views point into the url
 # ---
-# host:   the host, without its port
+# host:   the host, without its port, and an IPv6 address without its brackets
 # path:   the path and query, never empty
 # port:   the port, the scheme's own where the url has none
 # secure: whether it is an https url
@@ -75,20 +75,33 @@ fun find(text: view.View, a: u8, b: u8, c: u8) usize {
     ret i;
 }
 
+# whether a host is an IPv6 address, which an authority has in brackets
+fun bracketed(host: view.View) bool {
+    ret find(host, ':', ':', ':') != host.len;
+}
+
 # reads `host`, or `host:port`. userinfo is refused rather than ignored, because
 # an authority the caller did not expect must never be reached with credentials
 # the caller did not intend
 fun split_authority(authority: view.View, output: *Target) bool {
-    var colon: usize = authority.len;
-    var i:     usize = 0;
+    var i: usize = 0;
     for (i < authority.len) {
         if (authority.data[i] == '@' || !visible(authority.data[i])) { ret false; }
-        if (authority.data[i] == ':')                                { colon = i; }
         i = i + 1;
     }
-    if (colon == 0 || colon > MAX_HOST_BYTES) { ret false; }
+
+    # the colons of an address in brackets are its own
+    var colon: usize = find(authority, ':', ':', ':');
     output.host = front(authority, colon);
-    if (colon == authority.len) { ret true; }
+    if (authority.len != 0 && authority.data[0] == '[') {
+        val ends: usize = find(authority, ']', ']', ']');
+        if (ends == authority.len) { ret false; }
+        colon       = ends + 1;
+        output.host = front(rest(authority, 1), ends - 1);
+        if (!bracketed(output.host) || (colon != authority.len && authority.data[colon] != ':')) { ret false; }
+    }
+    if (output.host.len == 0 || output.host.len > MAX_HOST_BYTES) { ret false; }
+    if (colon == authority.len)                                   { ret true; }
 
     var port: usize = 0;
     i = colon + 1;
@@ -205,6 +218,40 @@ fun put_port(w: *Writer, port: u16) {
     }
 }
 
+fun put_authority(w: *Writer, host: view.View, port: u16, ported: bool) {
+    val address: bool = bracketed(host);
+    if (address) { put(w, '['); }
+    put_text(w, host);
+    if (address) { put(w, ']'); }
+    if (ported) {
+        put(w, ':');
+        put_port(w, port);
+    }
+}
+
+# the longest that `authority` writes
+pub val MAX_AUTHORITY_BYTES: usize = MAX_HOST_BYTES + 8;
+
+# write the authority that names a host
+# ---
+# host:   the host, as a target has it
+# port:   its port
+# ported: the port is written too
+# output: room for MAX_AUTHORITY_BYTES
+# ret:    how long it is, or zero for a host that is too long
+pub fun authority(host: view.View, port: u16, ported: bool, output: *u8) usize {
+    var w: Writer = Writer{data: output, capacity: MAX_AUTHORITY_BYTES};
+    put_authority(?w, host, port, ported);
+    if (w.full) { ret 0; }
+    ret w.len;
+}
+
+# whether a target's port is the one its scheme goes to by itself
+pub fun usual_port(target: Target) bool {
+    if (target.secure) { ret target.port == DEFAULT_HTTPS_PORT; }
+    ret target.port == DEFAULT_HTTP_PORT;
+}
+
 # a path, with its `.` and `..` segments taken out
 # ---
 # w:       the url, whose path so far does not end in a slash
@@ -280,11 +327,8 @@ pub fun resolve(base: Target, reference: view.View, output: *u8, capacity: usize
         left = rest(left, ends);
     }
     or {
-        put_text(?w, base.host);
-        if (secure && base.port != DEFAULT_HTTPS_PORT || !secure && base.port != DEFAULT_HTTP_PORT) {
-            put(?w, ':');
-            put_port(?w, base.port);
-        }
+        put_authority(?w, base.host, base.port,
+            !usual_port(Target{port: base.port, secure: secure}));
     }
     w.root = w.len;
 
@@ -330,6 +374,20 @@ test split__origins_and_paths {
         || split(view.view("https://:80/", 12), ?t)) { ret 11; }
 }
 
+test split__an_address_in_brackets {
+    var t:    Target;
+    var text: [MAX_AUTHORITY_BYTES]u8;
+    if (!split(view.view("http://[::1]/a", 14), ?t) || !view.view_eq_str(t.host, "::1")
+        || t.port != 80 || !view.view_eq_str(t.path, "/a")) { ret 1; }
+    if (!split(view.view("https://[2001:db8::1]:8443", 26), ?t)
+        || !view.view_eq_str(t.host, "2001:db8::1") || t.port != 8443) { ret 2; }
+    if (!view.view_eq_str(view.view(?text[0], authority(t.host, t.port, true, ?text[0])),
+        "[2001:db8::1]:8443")) { ret 3; }
+    if (split(view.view("http://[::1", 11), ?t) || split(view.view("http://[::1]80/", 15), ?t)
+        || split(view.view("http://::1/", 11), ?t) || split(view.view("http://[]/", 10), ?t)
+        || split(view.view("http://[a]/", 11), ?t)) { ret 4; }
+}
+
 #[testing]
 fun leads(base: str, reference: str, to: str) bool {
     var from:   Target;
@@ -361,6 +419,7 @@ test resolve__what_a_reference_leads_to {
     if (!leads("https://a:8443/x", "HTTP://b/y", "http://b/y"))           { ret 16; }
     if (!leads("https://a/x", "//b:81?z", "https://b:81/?z"))             { ret 17; }
     if (!leads("http://a/x", "/caf\xc3\xa9 b", "http://a/caf%C3%A9%20b")) { ret 18; }
+    if (!leads("http://[::1]:81/x", "y", "http://[::1]:81/y"))            { ret 19; }
 }
 
 test resolve__refuses_what_it_cannot_go_to {
