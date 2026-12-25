@@ -64,7 +64,7 @@ need = []
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^11.9.0"
-pin = "0d4cc6fae2d46a1d3ff0620ccd302217de3d1bd7"
+pin = "6147e7eb7ee65bcd3a667d198ec6c6ef1512e386"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
