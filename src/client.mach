@@ -72,7 +72,6 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
-#[testing]
 use std.types.string.str_len;
 use std.types.view;
 use tls_error: tls.error;
@@ -510,7 +509,7 @@ pub fun make(client: *Client, addresses: Addresses) bool {
     client.plane       = wake.no_waker();
     client.addresses   = addresses;
     client.trust       = nil;
-    client.user_agent  = view.view(USER_AGENT, 5);
+    client.user_agent  = view.view(USER_AGENT, str_len(USER_AGENT));
     client.route_count = 0;
     var i: usize = 0;
     for (i < MAX_CONNECTIONS) {
@@ -1849,6 +1848,13 @@ fun run_until_settled(fixture: *Fixture, limit: usize) Status {
         rounds = rounds + 1;
     }
     ret status;
+}
+
+test make__names_the_client {
+    var client: Client;
+    if (!make(?client, literal_addresses()))                { ret 1; }
+    if (!view.view_eq_str(client.user_agent, "mach-fetch")) { ret 2; }
+    ret 0;
 }
 
 test route__cleartext_overrides_url_authority {

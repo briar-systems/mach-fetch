@@ -227,6 +227,7 @@ pub fun begin(r: *Reader, request: method.Kind, items: *field.Field, capacity: u
     var configured: parser.Limits = parser.limits_default();
     configured.max_header_bytes = MAX_HEAD_BYTES;
     configured.max_headers      = limits.max_count;
+    configured.header_fields    = limits;
     configured.max_trailers     = MAX_TRAILERS;
     if (configured.max_headers > capacity) { configured.max_headers = capacity; }
     configured.max_body_bytes = max_body;
@@ -315,7 +316,7 @@ fun delimited(r: *Reader) bool {
 fun refused(e: parser.Error) Parse {
     if (e == parser.ERROR_START_LINE_LIMIT || e == parser.ERROR_HEADER_LINE_LIMIT
         || e == parser.ERROR_HEADER_BYTES_LIMIT || e == parser.ERROR_TRAILER_BYTES_LIMIT
-        || e == parser.ERROR_CHUNK_LINE_LIMIT || e == parser.ERROR_STORAGE_LIMIT
+        || e == parser.ERROR_HEADER_COUNT_LIMIT || e == parser.ERROR_CHUNK_LINE_LIMIT || e == parser.ERROR_STORAGE_LIMIT
         || e == parser.ERROR_BODY_LIMIT) { ret PARSE_LIMIT; }
 
     ret PARSE_INVALID;
@@ -503,6 +504,25 @@ test read__decodes_chunked_in_place {
     var p:    Parsed;
     if (reads("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", method.GET, false, ?p, ?data) != PARSE_OK) { ret 1; }
     if (!view.view_eq_str(p.body, "abcde"))                                                                                                       { ret 2; }
+}
+
+test read__holds_fields_to_the_callers_limits {
+    val text:  str          = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Long: abcdef\r\n\r\n";
+    var data:  [256]u8;
+    var items: [16]field.Field;
+    var r:     Reader;
+    var got:   Parsed;
+    val exact: field.Limits = field.limits(2, 27, 14, 6);
+    if (!begin(?r, method.GET, ?items[0], 16, exact, 256)
+        || read(?r, ?data[0], load(?data[0], text), false, ?got) != PARSE_OK) { ret 1; }
+
+    # what a caller checks its response against is what the reader held it to
+    if (!field.validate(got.fields, exact, false)) { ret 2; }
+    if (!begin(?r, method.GET, ?items[0], 16, field.limits(2, 27, 14, 5), 256)
+        || read(?r, ?data[0], load(?data[0], text), false, ?got) != PARSE_LIMIT) { ret 3; }
+    if (!begin(?r, method.GET, ?items[0], 16, field.limits(1, 27, 14, 6), 256)
+        || read(?r, ?data[0], load(?data[0], text), false, ?got) != PARSE_LIMIT) { ret 4; }
+    ret 0;
 }
 
 test read__skips_interim_and_honours_close {
