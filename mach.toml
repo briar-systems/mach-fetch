@@ -63,13 +63,13 @@ need = []
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^11.0.0"
-pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
+version = "^11.9.0"
+pin = "0d4cc6fae2d46a1d3ff0620ccd302217de3d1bd7"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
-version = "^0.31.0"
-pin = "7dbb0693d7af86083b498649c33697486bc247f9"
+version = "^0.31.2"
+pin = "41af92f7c667675b6a9b33ef8a89f98260bcf232"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
@@ -78,13 +78,13 @@ pin = "6117a5b39808402d57b71076533798c2bae0281d"
 
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
-version = "^0.20.0"
-pin = "5aa1616b52ba98aa34afaac08b7678e6abfa44d6"
+version = "^0.21.0"
+pin = "6a580fb333356fd5dffef4315825272b58aff6d9"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.27.0"
-pin = "799930006e289c883de6fa9f5b79454b01e1dca1"
+version = "^0.30.4"
+pin = "bba2a8d81f51c8ea583e499c21935f576aa11096"
 
 [dep.encoding]
 pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"

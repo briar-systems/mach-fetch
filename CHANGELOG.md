@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- std `^11.9.0`, crypto `^0.31.2`, tls `^0.21.0` and http `^0.30.4` are required. mach-http's parser keeps a head's lines in one storage, so a reader no longer has a line buffer beside it, and takes the same memory as before.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
