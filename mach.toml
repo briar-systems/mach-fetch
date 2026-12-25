@@ -1,6 +1,6 @@
 [project]
 id = "fetch"
-version = "0.6.0"
+version = "0.6.1"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
