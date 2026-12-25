@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
 ### Added
 
 - A new connection resumes TLS with a ticket the origin or proxy gave out before, over TCP and over QUIC, which spares both sides the certificate and its verification. Tickets are kept in memory for each peer and each way of reaching it, belong to one client, and are forgotten when it is given other anchors. A ticket that is refused costs a full handshake on the same connection. `client.resumptions` counts them. #36
