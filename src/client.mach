@@ -934,7 +934,9 @@ fun follow(exchange: *Exchange, now: time.Instant) bool {
         redirect.location(call.parsed.status, call.parsed.fields), ?text[0], MAX_URL_BYTES);
     if (exchange.hops == exchange.request.redirects.limit || length == 0
         || !urls.split(view.view(?text[0], length), ?target)
-        || (message.target.secure && !target.secure && !exchange.request.redirects.downgrade)) {
+        || (message.target.secure && !target.secure && !exchange.request.redirects.downgrade)
+        || (exchange.request.redirects.fn_allow != nil
+        && !exchange.request.redirects.fn_allow(exchange.request.redirects.allow_ctx, ?target))) {
         give_up(exchange, CAUSE_REDIRECT);
         ret false;
     }

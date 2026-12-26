@@ -21,9 +21,14 @@ use std.types.view;
 # limit:     how many it follows, one more being a failure. none for zero, and a
 #            redirect is then a response as any other
 # downgrade: whether one may lead from https to http
+# fn_allow:  optional per-hop check called with `allow_ctx` and the resolved
+#            target before connecting. returning false stops with CAUSE_REDIRECT
+# allow_ctx: caller context passed to `fn_allow`
 pub rec Policy {
     limit:     usize;
     downgrade: bool;
+    fn_allow:  fun(ptr, *url.Target) bool;
+    allow_ctx: ptr;
 }
 
 # redirects are responses as any other
@@ -33,7 +38,7 @@ pub fun none() Policy {
 
 # up to `limit` redirects are followed, and none from https to http
 pub fun up_to(limit: usize) Policy {
-    ret Policy{limit: limit, downgrade: false};
+    ret Policy{limit: limit, downgrade: false, fn_allow: nil, allow_ctx: nil};
 }
 
 # where a response leads
