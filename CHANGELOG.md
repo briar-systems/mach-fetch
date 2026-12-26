@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-26
+
+### Changed
+
+- **Breaking:** http `^0.34.0` and quic `^0.35.0` are required, so a project that also depends on them moves with it. A call that is given up while its answer is on its way over HTTP/2 no longer fails the other calls on its connection.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added

@@ -66,8 +66,8 @@ pin = "9460d648b587c625236db97a41ff74ce01958100"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
-version = "^0.31.2"
-pin = "41af92f7c667675b6a9b33ef8a89f98260bcf232"
+version = "^0.31.5"
+pin = "dbc4dd6e93140ded63bbf9d5aae3c1b9d44a8771"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
@@ -81,13 +81,13 @@ pin = "3edabbb0233a7d84240b40bba257bb58abe4ecf5"
 
 [dep.http]
 git = "https://github.com/briar-systems/mach-http"
-version = "^0.33.0"
-pin = "6ac49fd45cacb4aa3dc9d767beb7c4d9d389ee14"
+version = "^0.34.0"
+pin = "ac5c241e8d370b2fed0467c6bf6828a8a930aa5f"
 
 [dep.quic]
 git = "https://github.com/briar-systems/mach-quic"
-version = "^0.34.1"
-pin = "34264c748844fbb471ba97a9c5b0e013a0d148c4"
+version = "^0.35.0"
+pin = "e708489d7c61536cab20885f1e83487b7fbe3ff5"
 
 [dep.encoding]
 pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"
