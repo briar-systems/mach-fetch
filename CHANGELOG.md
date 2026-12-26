@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+### Added
+
+- Opt-in `Content-Encoding` response decompression (`gzip`, `x-gzip`, `deflate` zlib/raw, `zstd`) enabled via `Request.decompress`, bounded by `Request.max_response_bytes` (`CAUSE_TOO_LARGE` when exceeded, `CAUSE_PROTOCOL` on malformed or unsupported payloads). #44
+- Optional per-hop `fn_allow` callback and `allow_ctx` on `redirect.Policy`, evaluated before connecting to each redirect target (`CAUSE_REDIRECT` when denied). #45
+
 ## [0.6.2] - 2026-12-25
 
 The first published release since 0.4.1. The changes of 0.5.0, 0.6.0 and 0.6.1 are in it.
