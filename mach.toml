@@ -95,3 +95,13 @@ pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"
 git = "https://github.com/briar-systems/mach-quic"
 version = "^0.34.1"
 pin = "34264c748844fbb471ba97a9c5b0e013a0d148c4"
+
+[dep.deflate]
+git = "https://github.com/briar-systems/mach-deflate"
+version = "^0.2.1"
+pin = "4c6980e8d8fdf7db5cf7eb3f93eaa797d807530a"
+
+[dep.zstd]
+git = "https://github.com/briar-systems/mach-zstd"
+version = "^0.2.0"
+pin = "8731fec92710a0e3dce457767d4370c39b242e3f"

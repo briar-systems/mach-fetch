@@ -1,0 +1,544 @@
+# response content-encoding detection and streaming decompression
+#
+# inspects response headers for `content-encoding` (`gzip`, `x-gzip`, `deflate`,
+# `zstd`, `identity`) and drives streaming decompression into the caller's
+# response buffer while enforcing `max_response_bytes` on the decoded output.
+# for `deflate`, zlib framing is tried first and falls back to raw deflate when
+# the two-byte zlib header check fails.
+
+#[testing]
+use deflate_raw: deflate.deflate;
+use deflate.gzip;
+use deflate.inflate;
+use deflate.zlib;
+use http.core.field;
+use http.core.method;
+use http.core.status;
+use A: std.allocator;
+use std.allocator.page;
+#[testing]
+use V: std.collections.vector;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.view;
+use zstd_decode: zstd.decode;
+
+pub val WIRE_BYTES: usize = 4096;
+
+pub def Encoding: u8;
+pub val NONE:    Encoding = 0;
+pub val GZIP:    Encoding = 1;
+pub val DEFLATE: Encoding = 2;
+pub val ZSTD:    Encoding = 3;
+pub val INVALID: Encoding = 4;
+
+pub def Outcome: u8;
+pub val NEED_INPUT:  Outcome = 0;
+pub val HAVE_OUTPUT: Outcome = 1;
+pub val DONE:        Outcome = 2;
+pub val TOO_LARGE:   Outcome = 3;
+pub val PROTOCOL:    Outcome = 4;
+
+def DeflateMode: u8;
+val D_PROBE: DeflateMode = 0;
+val D_ZLIB:  DeflateMode = 1;
+val D_RAW:   DeflateMode = 2;
+
+def StepKind: u8;
+val STEP_NEED_INPUT:  StepKind = 0;
+val STEP_OUTPUT_FULL: StepKind = 1;
+val STEP_DONE:        StepKind = 2;
+val STEP_ERROR:       StepKind = 3;
+
+rec StepResult {
+    kind:    StepKind;
+    written: usize;
+}
+
+uni CodecState {
+    gz: gzip.Decompressor;
+    zl: zlib.Decompressor;
+    zs: zstd_decode.Decoder;
+}
+
+# streaming response decompressor and its wire staging buffer
+# ---
+# pages:      page allocator backing this decoder and its codec window
+# encoding:   detected content-encoding
+# streamed:   whether output is yielded piece by piece or gathered whole
+# caller_buf: caller's response buffer, receiving decoded bytes
+# caller_cap: capacity of `caller_buf`
+# wire_buf:   staging buffer holding compressed bytes read from the wire
+# wire_cap:   capacity of `wire_buf`
+# wire_pos:   read cursor inside `wire_buf`
+# wire_len:   valid compressed bytes in `wire_buf`
+# out_len:    decoded bytes currently in `caller_buf`
+# out_lent:   whether a streamed piece in `caller_buf` is lent to the caller
+# total_out:  total decoded bytes produced across the response
+# max_out:    decoded byte limit (`max_response_bytes` or `caller_cap`)
+# stream_end: whether the compressed stream reached its verified end
+# failed:     whether decompression already failed
+# codec:      active underlying codec state
+# dmode:      zlib vs raw deflate selection for `DEFLATE`
+# probe_buf:  first two bytes of a `deflate` stream for zlib header probing
+# probe_len:  bytes buffered in `probe_buf`
+# probe_pos:  bytes consumed from `probe_buf` in raw deflate fallback
+pub rec Decoder {
+    pages:      A.Allocator;
+    encoding:   Encoding;
+    streamed:   bool;
+    caller_buf: *u8;
+    caller_cap: usize;
+    wire_buf:   *u8;
+    wire_cap:   usize;
+    wire_pos:   usize;
+    wire_len:   usize;
+    out_len:    usize;
+    out_lent:   bool;
+    total_out:  u64;
+    max_out:    u64;
+    stream_end: bool;
+    failed:     bool;
+    codec:      CodecState;
+    dmode:      DeflateMode;
+    probe_buf:  [2]u8;
+    probe_len:  usize;
+    probe_pos:  usize;
+}
+
+fun trim(value: view.View) view.View {
+    var start: usize = 0;
+    var end:   usize = value.len;
+    for (start < end && (value.data[start] == ' ' || value.data[start] == '\t')) { start = start + 1; }
+    for (end > start && (value.data[end - 1] == ' ' || value.data[end - 1] == '\t')) { end = end - 1; }
+    if (start == end) { ret view.view(nil, 0); }
+    ret view.view(?value.data[start], end - start);
+}
+
+fun classify(token: view.View) Encoding {
+    if (field.name_equal(token, view.view("identity", 8))) { ret NONE; }
+    if (field.name_equal(token, view.view("gzip", 4))
+        || field.name_equal(token, view.view("x-gzip", 6))) { ret GZIP; }
+    if (field.name_equal(token, view.view("deflate", 7))) { ret DEFLATE; }
+    if (field.name_equal(token, view.view("zstd", 4)))    { ret ZSTD; }
+    ret INVALID;
+}
+
+# whether a response with `kind` and `code` carries a message body
+pub fun has_body(kind: method.Kind, code: status.Status) bool {
+    ret kind != method.HEAD && code != 204 && code != 304 && !(code >= 100 && code < 200);
+}
+
+# inspect `fields` for a supported `content-encoding`, or `NONE` when absent
+# ---
+# fields: response header fields
+# ret:    detected encoding, `NONE` for none or `identity`, `INVALID` if unknown
+pub fun encoding_of(fields: *field.Fields) Encoding {
+    if (fields == nil || !fields.valid) { ret NONE; }
+    var seen:   bool     = false;
+    var result: Encoding = NONE;
+    var i:      usize    = 0;
+    for (i < fields.len) {
+        val item: *field.Field = ?fields.items[i];
+        if (field.name_equal(item.name, view.view(field.CONTENT_ENCODING, 16))) {
+            val current: Encoding = classify(trim(item.value));
+            if (current == INVALID) { ret INVALID; }
+            if (seen) {
+                if (result != NONE || current != NONE) { ret INVALID; }
+            }
+            result = current;
+            seen   = true;
+        }
+        i = i + 1;
+    }
+    ret result;
+}
+
+# effective encoding for a response, ignoring `content-encoding` on bodyless
+# responses such as HEAD, 204 and 304
+# ---
+# kind:   request method
+# code:   response status
+# fields: response header fields
+# ret:    encoding to apply, `NONE` when no body is decoded
+pub fun response_encoding(kind: method.Kind, code: status.Status, fields: *field.Fields) Encoding {
+    if (!has_body(kind, code)) { ret NONE; }
+    ret encoding_of(fields);
+}
+
+# allocate and initialize a streaming decoder for `encoding`
+# ---
+# encoding:    `GZIP`, `DEFLATE` or `ZSTD`
+# streamed:    whether pieces are lent to the caller incrementally
+# caller_buf:  caller's response buffer
+# caller_cap:  capacity of `caller_buf`
+# initial:     compressed wire bytes already read before header inspection
+# initial_len: length of `initial`
+# max_out:     maximum decompressed bytes allowed
+# ret:         allocated decoder, or nil on allocation failure
+pub fun open(encoding: Encoding, streamed: bool, caller_buf: *u8, caller_cap: usize,
+    initial: *u8, initial_len: usize, max_out: u64) *Decoder {
+    var pages: A.Allocator;
+    val mk:    err[A.Error] = page.make(?pages);
+    if (sel mk.err) { ret nil; }
+
+    val made: res[*Decoder, A.Error] = A.allocate[Decoder](?pages, 1);
+    if (sel made.err) { ret nil; }
+    val d: *Decoder = made.ok;
+    memory.raw_zero(d::ptr, $size_of(Decoder));
+    d.pages      = pages;
+    d.encoding   = encoding;
+    d.streamed   = streamed;
+    d.caller_buf = caller_buf;
+    d.caller_cap = caller_cap;
+    d.max_out    = max_out;
+
+    var wire_cap: usize = WIRE_BYTES;
+    if (initial_len > wire_cap) { wire_cap = initial_len; }
+    val wbuf: res[*u8, A.Error] = A.allocate[u8](?d.pages, wire_cap);
+    if (sel wbuf.err) {
+        A.deallocate[Decoder](?pages, d, 1);
+        ret nil;
+    }
+    d.wire_buf = wbuf.ok;
+    d.wire_cap = wire_cap;
+    if (initial_len > 0) {
+        memory.raw_copy(d.wire_buf::ptr, initial::ptr, initial_len);
+        d.wire_len = initial_len;
+    }
+
+    if (!init_codec(d)) {
+        A.deallocate[u8](?d.pages, d.wire_buf, d.wire_cap);
+        A.deallocate[Decoder](?pages, d, 1);
+        ret nil;
+    }
+    ret d;
+}
+
+fun init_codec(d: *Decoder) bool {
+    if (d.encoding == GZIP) {
+        val made: res[gzip.Decompressor, inflate.InflateError] = gzip.init(?d.pages);
+        if (sel made.err) { ret false; }
+        d.codec.gz = made.ok;
+        ret true;
+    }
+    if (d.encoding == DEFLATE) {
+        val made: res[zlib.Decompressor, inflate.InflateError] = zlib.init(?d.pages);
+        if (sel made.err) { ret false; }
+        d.codec.zl = made.ok;
+        d.dmode    = D_PROBE;
+        ret true;
+    }
+    if (d.encoding == ZSTD) {
+        val made: res[zstd_decode.Decoder, zstd_decode.ZstdError] = zstd_decode.init(?d.pages,
+            zstd_decode.limits_default());
+        if (sel made.err) { ret false; }
+        d.codec.zs = made.ok;
+        ret true;
+    }
+    ret false;
+}
+
+# release the decoder and all memory it owns
+pub fun close(d: *Decoder) {
+    if (d == nil)              { ret; }
+    if (d.encoding == GZIP)    { gzip.dnit(?d.codec.gz); }
+    or (d.encoding == DEFLATE) { zlib.dnit(?d.codec.zl); }
+    or (d.encoding == ZSTD)    { zstd_decode.dnit(?d.codec.zs); }
+    if (d.wire_buf != nil) {
+        A.deallocate[u8](?d.pages, d.wire_buf, d.wire_cap);
+        d.wire_buf = nil;
+    }
+    var pages: A.Allocator = d.pages;
+    A.deallocate[Decoder](?pages, d, 1);
+}
+
+fun from_inflate_status(st: inflate.Status) StepKind {
+    if (st == inflate.DONE)        { ret STEP_DONE; }
+    if (st == inflate.OUTPUT_FULL) { ret STEP_OUTPUT_FULL; }
+    ret STEP_NEED_INPUT;
+}
+
+fun step_gzip(d: *Decoder, dst: *u8, dst_len: usize, wire_eof: bool) StepResult {
+    var written: usize = 0;
+    if (d.wire_pos < d.wire_len) {
+        val r: res[inflate.Progress, inflate.InflateError] = gzip.decompress(?d.codec.gz,
+            ?d.wire_buf[d.wire_pos], d.wire_len - d.wire_pos, dst, dst_len);
+        if (sel r.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+        val p: inflate.Progress = r.ok;
+        d.wire_pos = d.wire_pos + p.consumed;
+        written    = p.written;
+        if (p.status == inflate.OUTPUT_FULL) { ret StepResult{kind: STEP_OUTPUT_FULL, written: written}; }
+    }
+    if (wire_eof && d.wire_pos == d.wire_len) {
+        val fin: res[inflate.Progress, inflate.InflateError] = gzip.finish(?d.codec.gz,
+            ?dst[written], dst_len - written);
+        if (sel fin.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+        val p: inflate.Progress = fin.ok;
+        written = written + p.written;
+        ret StepResult{kind: from_inflate_status(p.status), written: written};
+    }
+    ret StepResult{kind: STEP_NEED_INPUT, written: written};
+}
+
+fun header_check_failed(e: inflate.InflateError) bool {
+    if (!sel e.malformed) { ret false; }
+    val defect: inflate.Defect = e.malformed.defect;
+    ret (sel defect.method) || (sel defect.window) || (sel defect.header_check);
+}
+
+fun step_deflate(d: *Decoder, dst: *u8, dst_len: usize, wire_eof: bool) StepResult {
+    if (d.dmode == D_PROBE) {
+        for (d.probe_len < 2 && d.wire_pos < d.wire_len) {
+            d.probe_buf[d.probe_len] = d.wire_buf[d.wire_pos];
+            d.probe_len              = d.probe_len + 1;
+            d.wire_pos               = d.wire_pos + 1;
+        }
+        if (d.probe_len < 2) {
+            if (!wire_eof) { ret StepResult{kind: STEP_NEED_INPUT, written: 0}; }
+            d.dmode     = D_RAW;
+            d.probe_pos = 0;
+            inflate.reset(?d.codec.zl.inf);
+        }
+        or {
+            val probe: res[inflate.Progress, inflate.InflateError] = zlib.decompress(?d.codec.zl,
+                ?d.probe_buf[0], 2, dst, 0);
+            if (sel probe.err) {
+                if (!header_check_failed(probe.err)) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+                d.dmode     = D_RAW;
+                d.probe_pos = 0;
+                inflate.reset(?d.codec.zl.inf);
+            }
+            or {
+                d.dmode     = D_ZLIB;
+                d.probe_pos = 2;
+            }
+        }
+    }
+
+    if (d.dmode == D_ZLIB) {
+        var src:     *u8   = nil;
+        var src_len: usize = d.wire_len - d.wire_pos;
+        if (src_len > 0) { src = ?d.wire_buf[d.wire_pos]; }
+        val r: res[inflate.Progress, inflate.InflateError] = zlib.decompress(?d.codec.zl,
+            src, src_len, dst, dst_len);
+        if (sel r.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+        val p: inflate.Progress = r.ok;
+        d.wire_pos = d.wire_pos + p.consumed;
+        if (p.status == inflate.DONE)        { ret StepResult{kind: STEP_DONE, written: p.written}; }
+        if (p.status == inflate.OUTPUT_FULL) { ret StepResult{kind: STEP_OUTPUT_FULL, written: p.written}; }
+        if (wire_eof && d.wire_pos == d.wire_len) {
+            val fin: err[inflate.InflateError] = zlib.finish(?d.codec.zl);
+            if (sel fin.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+            ret StepResult{kind: STEP_DONE, written: p.written};
+        }
+        ret StepResult{kind: STEP_NEED_INPUT, written: p.written};
+    }
+
+    var written: usize = 0;
+    if (d.probe_pos < d.probe_len) {
+        val r: res[inflate.Progress, inflate.InflateError] = inflate.decompress(?d.codec.zl.inf,
+            ?d.probe_buf[d.probe_pos], d.probe_len - d.probe_pos, dst, dst_len);
+        if (sel r.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+        val p: inflate.Progress = r.ok;
+        d.probe_pos = d.probe_pos + p.consumed;
+        written     = p.written;
+        if (p.status == inflate.DONE)        { ret StepResult{kind: STEP_DONE, written: written}; }
+        if (p.status == inflate.OUTPUT_FULL) { ret StepResult{kind: STEP_OUTPUT_FULL, written: written}; }
+    }
+
+    var src:     *u8   = nil;
+    var src_len: usize = d.wire_len - d.wire_pos;
+    if (src_len > 0) { src = ?d.wire_buf[d.wire_pos]; }
+    val r: res[inflate.Progress, inflate.InflateError] = inflate.decompress(?d.codec.zl.inf,
+        src, src_len, ?dst[written], dst_len - written);
+    if (sel r.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+    val p: inflate.Progress = r.ok;
+    d.wire_pos = d.wire_pos + p.consumed;
+    written    = written + p.written;
+    if (p.status == inflate.DONE)        { ret StepResult{kind: STEP_DONE, written: written}; }
+    if (p.status == inflate.OUTPUT_FULL) { ret StepResult{kind: STEP_OUTPUT_FULL, written: written}; }
+    if (wire_eof && d.probe_pos == d.probe_len && d.wire_pos == d.wire_len) {
+        val fin: err[inflate.InflateError] = inflate.finish(?d.codec.zl.inf);
+        if (sel fin.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+        ret StepResult{kind: STEP_DONE, written: written};
+    }
+    ret StepResult{kind: STEP_NEED_INPUT, written: written};
+}
+
+fun step_zstd(d: *Decoder, dst: *u8, dst_len: usize, wire_eof: bool) StepResult {
+    var written: usize = 0;
+    for {
+        var src:     *u8   = nil;
+        var src_len: usize = d.wire_len - d.wire_pos;
+        if (src_len > 0) { src = ?d.wire_buf[d.wire_pos]; }
+        val r: res[zstd_decode.Progress, zstd_decode.ZstdError] = zstd_decode.decompress(
+            ?d.codec.zs, src, src_len, ?dst[written], dst_len - written);
+        if (sel r.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+        val p: zstd_decode.Progress = r.ok;
+        d.wire_pos = d.wire_pos + p.consumed;
+        written    = written + p.written;
+
+        if (p.status == zstd_decode.OUTPUT_FULL) {
+            ret StepResult{kind: STEP_OUTPUT_FULL, written: written};
+        }
+        if (d.wire_pos < d.wire_len) { cnt; }
+        if (wire_eof) {
+            val fin: err[zstd_decode.ZstdError] = zstd_decode.finish(?d.codec.zs);
+            if (sel fin.err) { ret StepResult{kind: STEP_ERROR, written: 0}; }
+            ret StepResult{kind: STEP_DONE, written: written};
+        }
+        ret StepResult{kind: STEP_NEED_INPUT, written: written};
+    }
+}
+
+fun step(d: *Decoder, dst: *u8, dst_len: usize, wire_eof: bool) StepResult {
+    if (d.encoding == GZIP)    { ret step_gzip(d, dst, dst_len, wire_eof); }
+    if (d.encoding == DEFLATE) { ret step_deflate(d, dst, dst_len, wire_eof); }
+    if (d.encoding == ZSTD)    { ret step_zstd(d, dst, dst_len, wire_eof); }
+    ret StepResult{kind: STEP_ERROR, written: 0};
+}
+
+# advance decompression using buffered wire bytes and `wire_eof`, writing
+# decoded bytes into `caller_buf` up to `caller_cap` and `max_out`
+# ---
+# d:        the decoder
+# wire_eof: true once the underlying HTTP message has ended
+# ret:      `NEED_INPUT`, `HAVE_OUTPUT`, `DONE`, `TOO_LARGE` or `PROTOCOL`
+pub fun pump(d: *Decoder, wire_eof: bool) Outcome {
+    if (d.failed) { ret PROTOCOL; }
+
+    for {
+        if (d.stream_end)                            { ret DONE; }
+        if (d.streamed && d.out_len == d.caller_cap) { ret HAVE_OUTPUT; }
+
+        val left_max: u64  = d.max_out - d.total_out;
+        val probing:  bool = left_max == 0;
+        if (probing && d.streamed && d.out_len > 0) { ret HAVE_OUTPUT; }
+
+        var probe:   u8;
+        var dst:     *u8   = ?probe;
+        var dst_len: usize = 1;
+        if (!probing) {
+            val cap_left: usize = d.caller_cap - d.out_len;
+            dst     = ?d.caller_buf[d.out_len];
+            dst_len = cap_left;
+            if (left_max < dst_len::u64) { dst_len = left_max::usize; }
+        }
+
+        val s: StepResult = step(d, dst, dst_len, wire_eof);
+        if (s.kind == STEP_ERROR) {
+            d.failed = true;
+            ret PROTOCOL;
+        }
+        if (probing && s.written > 0) {
+            d.failed = true;
+            ret TOO_LARGE;
+        }
+        if (!probing) {
+            d.out_len   = d.out_len + s.written;
+            d.total_out = d.total_out + s.written::u64;
+        }
+
+        if (s.kind == STEP_DONE) {
+            d.stream_end = true;
+            if (d.streamed && d.out_len > 0) { ret HAVE_OUTPUT; }
+            ret DONE;
+        }
+        if (s.kind == STEP_NEED_INPUT) {
+            if (d.streamed && d.out_len > 0) { ret HAVE_OUTPUT; }
+            ret NEED_INPUT;
+        }
+    }
+}
+
+test encoding_of__parses_trimmed_case_insensitive_tokens {
+    var items:  [4]field.Field;
+    var fields: field.Fields = field.init(?items[0], 4, field.limits(4, 256, 64, 64));
+    if (encoding_of(?fields) != NONE) { ret 1; }
+
+    field.append(?fields, field.Field{name: view.view("Content-Encoding", 16), value: view.view("  GZip \t", 8)});
+    if (encoding_of(?fields) != GZIP) { ret 2; }
+
+    field.reset(?fields);
+    field.append(?fields, field.Field{name: view.view("content-encoding", 16), value: view.view("X-GZIP", 6)});
+    if (encoding_of(?fields) != GZIP) { ret 3; }
+
+    field.reset(?fields);
+    field.append(?fields, field.Field{name: view.view("content-encoding", 16), value: view.view("Deflate", 7)});
+    if (encoding_of(?fields) != DEFLATE) { ret 4; }
+
+    field.reset(?fields);
+    field.append(?fields, field.Field{name: view.view("content-encoding", 16), value: view.view("ZSTD", 4)});
+    if (encoding_of(?fields) != ZSTD) { ret 5; }
+
+    field.reset(?fields);
+    field.append(?fields, field.Field{name: view.view("content-encoding", 16), value: view.view("Identity", 8)});
+    if (encoding_of(?fields) != NONE) { ret 6; }
+
+    field.reset(?fields);
+    field.append(?fields, field.Field{name: view.view("content-encoding", 16), value: view.view("br", 2)});
+    if (encoding_of(?fields) != INVALID) { ret 7; }
+
+    field.reset(?fields);
+    field.append(?fields, field.Field{name: view.view("content-encoding", 16), value: view.view("gzip, deflate", 13)});
+    if (encoding_of(?fields) != INVALID) { ret 8; }
+}
+
+test pump__handles_single_byte_chunks_and_max_out_boundary {
+    var pages: A.Allocator;
+    page.make(?pages);
+    var raw: [100]u8;
+    var i:   usize = 0;
+    for (i < 100) {
+        raw[i] = ('A' + (i % 26)::u8);
+        i      = i + 1;
+    }
+
+    val comp_res: res[V.Vector[u8], deflate_raw.DeflateError] = deflate_raw.compress_alloc(
+        ?pages, deflate_raw.DEFAULT_LEVEL, deflate_raw.RAW, ?raw[0], 100);
+    if (sel comp_res.err) { ret 1; }
+    var comp: V.Vector[u8] = comp_res.ok;
+    fin { V.dnit[u8](?comp); }
+
+    # 1. feed raw deflate one byte at a time with exact max_out == 100
+    var out: [100]u8;
+    val d:   *Decoder = open(DEFLATE, false, ?out[0], 100, nil, 0, 100);
+    if (d == nil) { ret 2; }
+    i = 0;
+    for (i < comp.len) {
+        d.wire_buf[0] = comp.data[i];
+        d.wire_pos    = 0;
+        d.wire_len    = 1;
+        val st: Outcome = pump(d, i + 1 == comp.len);
+        if (i + 1 < comp.len && st != NEED_INPUT) {
+            close(d);
+            ret 3;
+        }
+        if (i + 1 == comp.len && st != DONE) {
+            close(d);
+            ret 4;
+        }
+        i = i + 1;
+    }
+    if (d.out_len != 100 || !view.view_eq(view.view(?out[0], 100), view.view(?raw[0], 100))) {
+        close(d);
+        ret 5;
+    }
+    close(d);
+
+    # 2. max_out == 99 fails with TOO_LARGE
+    val d2: *Decoder = open(DEFLATE, false, ?out[0], 100, comp.data, comp.len, 99);
+    if (d2 == nil) { ret 6; }
+    if (pump(d2, true) != TOO_LARGE) {
+        close(d2);
+        ret 7;
+    }
+    close(d2);
+    ret 0;
+}

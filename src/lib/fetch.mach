@@ -11,6 +11,8 @@
 #[testing]
 use fetch.test.addresses;
 #[testing]
+use fetch.test.decompress;
+#[testing]
 use fetch.test.h2;
 #[testing]
 use fetch.test.policy;
