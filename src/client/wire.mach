@@ -52,6 +52,7 @@ pub val PARSE_LIMIT:      Parse = 4;
 #               describe it are left out
 # proxied:      it is written for a proxy, which is told the whole url
 # credentials:  what lets the client use that proxy, empty for nothing
+# decompress:   whether gzip, deflate and zstd responses are accepted
 pub rec Message {
     method:       method.Kind;
     target:       url.Target;
@@ -63,6 +64,7 @@ pub rec Message {
     emptied:      bool;
     proxied:      bool;
     credentials:  view.View;
+    decompress:   bool;
 }
 
 fun digit(c: u8) bool {
@@ -345,7 +347,7 @@ pub fun compose(output: *Section, message: *Message) bool {
     if (!valid_headers(message.headers, message.header_count))                { ret false; }
     if (message.body.len != 0 && message.body.data == nil)                    { ret false; }
     if (message.body.len != 0 && (kind == method.GET || kind == method.HEAD)) { ret false; }
-    if (message.header_count + 4 > MAX_FIELDS)                                { ret false; }
+    if (message.header_count + 5 > MAX_FIELDS)                                { ret false; }
 
     # host, with the port when it is not the scheme's own
     output.host_len = url.authority(goes.host, goes.port, !url.usual_port(goes), ?output.host[0]);
@@ -357,6 +359,10 @@ pub fun compose(output: *Section, message: *Message) bool {
     if (message.user_agent.len != 0
         && !supplies(message.headers, message.header_count, field.USER_AGENT, 10)) {
         ok = ok && add(?output.fields, field.USER_AGENT, message.user_agent);
+    }
+    if (message.decompress
+        && !supplies(message.headers, message.header_count, field.ACCEPT_ENCODING, 15)) {
+        ok = ok && add(?output.fields, field.ACCEPT_ENCODING, view.view("gzip, deflate, zstd", 19));
     }
     if (message.proxied) { ok = ok && add_credentials(?output.fields, message.credentials); }
     var i: usize = 0;
@@ -573,6 +579,23 @@ test encode_request__writes_the_clients_fields {
     val written: usize = encode_request(?value, ?out[0], 512).length;
     if (!view.view_eq_str(view.view(?out[0], written),
         "POST /order?x=1 HTTP/1.1\r\nhost: 127.0.0.1:14001\r\nuser-agent: fetch\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nhi")) { ret 1; }
+}
+
+test encode_request__adds_accept_encoding_when_decompress_enabled {
+    var out:   [512]u8;
+    var value: Message = message_to(method.GET, "http://a.test/");
+    value.decompress = true;
+    var written: usize = encode_request(?value, ?out[0], 512).length;
+    if (!view.view_eq_str(view.view(?out[0], written),
+        "GET / HTTP/1.1\r\nhost: a.test\r\naccept-encoding: gzip, deflate, zstd\r\n\r\n")) { ret 1; }
+
+    var headers: [1]field.Field;
+    headers[0]         = field.Field{name: view.view("Accept-Encoding", 15), value: view.view("gzip", 4)};
+    value.headers      = ?headers[0];
+    value.header_count = 1;
+    written            = encode_request(?value, ?out[0], 512).length;
+    if (!view.view_eq_str(view.view(?out[0], written),
+        "GET / HTTP/1.1\r\nhost: a.test\r\nAccept-Encoding: gzip\r\n\r\n")) { ret 2; }
 }
 
 test encode_request__leaves_out_what_another_origin_must_not_see {

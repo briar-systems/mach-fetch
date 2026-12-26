@@ -108,6 +108,11 @@ fun read(line: *pipe.Pipe, value: *call.Call, landed: pipe.Outcome) {
     val parsed: wire.Parse = wire.read(?value.reader, value.buffer, before + landed.bytes,
         landed.end, ?value.parsed);
     value.body_bytes = value.body_bytes + (value.reader.held - before)::u64;
+    if (awaiting_head && call.headed(value)) { call.on_headed(value); }
+    if (value.body_bytes > value.max_body) {
+        call.fail(value, cause.TOO_LARGE);
+        ret;
+    }
     if (parsed == wire.PARSE_OK) {
         call.complete(value);
         ret;

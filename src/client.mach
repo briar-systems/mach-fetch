@@ -40,6 +40,7 @@ use crypto.contracts;
 use fetch.client.alarm;
 use calls:  fetch.client.call;
 use causes: fetch.client.cause;
+use fetch.client.codec;
 use fetch.client.connection;
 use fetch.client.endpoints;
 use fetch.client.names;
@@ -191,6 +192,8 @@ pub rec Request {
     idle_timeout_ns: u64;
     # the response is ready at its head, and `body` pulls the rest
     streamed: bool;
+    # whether gzip, deflate and zstd content-encoding is decoded automatically
+    decompress: bool;
     # the one version of HTTP to send it over, or version.ANY for whichever the
     # origin speaks
     version: version.Version;
@@ -215,6 +218,7 @@ pub fun request(kind: method.Kind, url: view.View) Request {
     value.replay_safe        = method.is_idempotent(kind);
     value.idle_timeout_ns    = 0;
     value.streamed           = false;
+    value.decompress         = false;
     value.version            = version.ANY;
     value.redirects          = redirect.none();
     value.retries            = retry.none();
@@ -373,6 +377,9 @@ val REPEATS: Verdict = 3;
 # hops:             how many redirects it followed
 # repeats:          how often its policy sent it again
 # resume_at:        when it goes again, while it is PAUSED
+# decoder:          active streaming decompressor for the response body, or nil
+# checked_encoding: whether the response's content-encoding has been checked
+# decode_failed:    whether header validation or decompression failed
 # live:             it was made
 pub rec Exchange {
     client:           *Client;
@@ -390,6 +397,9 @@ pub rec Exchange {
     hops:             usize;
     repeats:          usize;
     resume_at:        time.Instant;
+    decoder:          *codec.Decoder;
+    checked_encoding: bool;
+    decode_failed:    bool;
     live:             bool;
 }
 
@@ -573,6 +583,9 @@ pub fun make_exchange(exchange: *Exchange, request: *u8, request_capacity: usize
     exchange.hops               = 0;
     exchange.repeats            = 0;
     exchange.resume_at          = exchange.deadline;
+    exchange.decoder            = nil;
+    exchange.checked_encoding   = false;
+    exchange.decode_failed      = false;
     exchange.call.encoded       = request;
     exchange.call.encoded_len   = 0;
     exchange.call.encoded_body  = 0;
@@ -667,6 +680,7 @@ fun give_up(exchange: *Exchange, why: Cause) Status {
 
 # checks a request and sends it on its way, as far as that goes at once
 fun start_exchange(exchange: *Exchange, now: time.Instant) Status {
+    release_decoder(exchange);
     val request: Request     = exchange.request;
     val call:    *calls.Call = ?exchange.call;
     exchange.standing   = BEGUN;
@@ -676,10 +690,9 @@ fun start_exchange(exchange: *Exchange, now: time.Instant) Status {
     exchange.url        = request.url;
     calls.clear(call);
     calls.progress(call, now);
-    call.max_body = body_limit(request, call.capacity);
-    call.message  = wire.Message{method: request.method, headers: request.headers,
+    call.message = wire.Message{method: request.method, headers: request.headers,
         header_count: request.header_count, body: request.body,
-        user_agent:   exchange.client.user_agent};
+        user_agent:   exchange.client.user_agent, decompress: request.decompress};
     if (!urls.split(request.url, ?call.message.target)) { ret refuse(exchange, CAUSE_ADDRESS); }
     if (!launch(exchange))                              { ret FAILED; }
     ret poll(exchange, now);
@@ -691,9 +704,15 @@ fun start_exchange(exchange: *Exchange, now: time.Instant) Status {
 fun launch(exchange: *Exchange) bool {
     val client: *Client     = exchange.client;
     val call:   *calls.Call = ?exchange.call;
-    exchange.attempts = 0;
-    exchange.verdict  = OPEN;
-    call.streamed     = exchange.request.streamed;
+    exchange.attempts         = 0;
+    exchange.verdict          = OPEN;
+    exchange.checked_encoding = false;
+    exchange.decode_failed    = false;
+    call.streamed             = exchange.request.streamed;
+    call.decompress           = exchange.request.decompress;
+    call.plain_max_body       = body_limit(exchange.request, call.capacity);
+    if (call.decompress) { call.max_body = wire.NO_LIMIT; }
+    or                   { call.max_body = call.plain_max_body; }
 
     # an https peer, or a proxy over https, is reached over tls, and only against
     # anchors the owner configured. without them it is refused rather than reached
@@ -913,12 +932,19 @@ fun go_on(exchange: *Exchange, now: time.Instant) bool {
         ret false;
     }
     if (exchange.verdict == MOVES) { ret follow(exchange, now); }
+    release_decoder(exchange);
     calls.rewind(call);
-    call.streamed     = exchange.request.streamed;
-    call.state        = calls.WAITING;
-    exchange.verdict  = OPEN;
-    exchange.reused   = false;
-    exchange.standing = PAUSED;
+    call.streamed       = exchange.request.streamed;
+    call.decompress     = exchange.request.decompress;
+    call.plain_max_body = body_limit(exchange.request, call.capacity);
+    if (call.decompress) { call.max_body = wire.NO_LIMIT; }
+    or                   { call.max_body = call.plain_max_body; }
+    call.state                = calls.WAITING;
+    exchange.verdict          = OPEN;
+    exchange.reused           = false;
+    exchange.checked_encoding = false;
+    exchange.decode_failed    = false;
+    exchange.standing         = PAUSED;
     ret true;
 }
 
@@ -996,6 +1022,15 @@ pub fun poll(exchange: *Exchange, now: time.Instant) Status {
             if (exchange.verdict != KEPT) { turn_away(exchange, now); }
         }
         if (exchange.verdict == KEPT) {
+            if (exchange.decode_failed) { ret FAILED; }
+            if (calls.headed(call)) {
+                if (exchange.decoder == nil && !prepare_decoder(exchange, now)) { ret FAILED; }
+                if (exchange.decoder != nil) {
+                    if (exchange.decoder.failed)   { ret FAILED; }
+                    if (exchange.request.streamed) { ret OK; }
+                    ret pump_whole(exchange, now);
+                }
+            }
             if (calls.ready(call))          { ret OK; }
             if (call.state == calls.BROKEN) { ret FAILED; }
             ret PENDING;
@@ -1023,7 +1058,8 @@ pub fun body(exchange: *Exchange, now: time.Instant, piece: *view.View) Status {
     if (exchange == nil || piece == nil || !exchange.request.streamed) { ret INVALID; }
     @piece = view.view(nil, 0);
     val polled: Status = poll(exchange, now);
-    if (polled != OK) { ret polled; }
+    if (polled != OK)            { ret polled; }
+    if (exchange.decoder != nil) { ret pump_streamed(exchange, now, piece); }
 
     # the piece lent last is all the buffer holds, so giving it back empties it
     val call: *calls.Call = ?exchange.call;
@@ -1101,6 +1137,7 @@ pub fun finish(exchange: *Exchange) bool {
     if (begun && exchange.call.bound) {
         connection.leave(exchange.connection, ?exchange.call, clock.instant());
     }
+    release_decoder(exchange);
     ret true;
 }
 
@@ -1166,8 +1203,135 @@ pub fun shutdown(client: *Client) Status {
 pub fun destroy_exchange(exchange: *Exchange) bool {
     if (!finish(exchange))   { ret false; }
     if (exchange.call.bound) { ret false; }
+    release_decoder(exchange);
     exchange.live = false;
     ret true;
+}
+
+fun release_decoder(exchange: *Exchange) {
+    if (exchange.decoder == nil || exchange.call.bound) { ret; }
+    val d: *codec.Decoder = exchange.decoder;
+    exchange.call.buffer   = d.caller_buf;
+    exchange.call.capacity = d.caller_cap;
+    codec.close(d);
+    exchange.decoder = nil;
+}
+
+fun fail_call(exchange: *Exchange, why: Cause, now: time.Instant) {
+    val call: *calls.Call = ?exchange.call;
+    calls.fail(call, why);
+    if (call.bound)              { connection.leave(exchange.connection, call, now); }
+    if (exchange.decoder != nil) { exchange.decoder.failed = true; }
+    exchange.decode_failed = true;
+    exchange.verdict       = KEPT;
+}
+
+fun prepare_decoder(exchange: *Exchange, now: time.Instant) bool {
+    if (exchange.checked_encoding) { ret !exchange.decode_failed; }
+    exchange.checked_encoding = true;
+    if (!exchange.request.decompress) { ret true; }
+
+    val call: *calls.Call    = ?exchange.call;
+    val enc:  codec.Encoding = codec.response_encoding(call.message.method,
+        call.parsed.status, call.parsed.fields);
+    if (enc == codec.NONE) { ret true; }
+    if (enc == codec.INVALID) {
+        fail_call(exchange, CAUSE_PROTOCOL, now);
+        ret false;
+    }
+
+    val max_out: u64            = body_limit(exchange.request, call.capacity);
+    val d:       *codec.Decoder = codec.open(enc, exchange.request.streamed,
+        call.buffer, call.capacity, call.buffer, call.reader.held, max_out);
+    if (d == nil) {
+        fail_call(exchange, CAUSE_CAPACITY, now);
+        ret false;
+    }
+    exchange.decoder = d;
+    call.buffer      = d.wire_buf;
+    call.capacity    = d.wire_cap;
+    call.streamed    = true;
+    wire.drop_body(?call.reader);
+    call.parsed.body = view.view(nil, 0);
+    ret true;
+}
+
+fun pull_wire(exchange: *Exchange, now: time.Instant) bool {
+    val call: *calls.Call    = ?exchange.call;
+    val d:    *codec.Decoder = exchange.decoder;
+    d.wire_pos = 0;
+    d.wire_len = 0;
+    wire.drop_body(?call.reader);
+    call.parsed.body = view.view(nil, 0);
+    if (call.bound && (call.state == calls.HELD || call.state == calls.WRITING)) {
+        if (call.state == calls.HELD) { calls.progress(call, now); }
+        connection.pull(exchange.connection, call, now);
+        ret call.reader.held > 0 || call.state == calls.COMPLETE || call.state == calls.BROKEN;
+    }
+    ret false;
+}
+
+fun pump_step(exchange: *Exchange, now: time.Instant) bool {
+    val call: *calls.Call    = ?exchange.call;
+    val d:    *codec.Decoder = exchange.decoder;
+    if (call.reader.held > d.wire_len) {
+        d.wire_pos = 0;
+        d.wire_len = call.reader.held;
+    }
+    if (d.stream_end) { ret true; }
+    val outcome: codec.Outcome = codec.pump(d, call.state == calls.COMPLETE);
+    if (outcome == codec.PROTOCOL) {
+        fail_call(exchange, CAUSE_PROTOCOL, now);
+        ret false;
+    }
+    if (outcome == codec.TOO_LARGE) {
+        fail_call(exchange, CAUSE_TOO_LARGE, now);
+        ret false;
+    }
+    ret true;
+}
+
+fun pump_next(exchange: *Exchange, now: time.Instant) bool {
+    val call: *calls.Call    = ?exchange.call;
+    val d:    *codec.Decoder = exchange.decoder;
+    if (call.state == calls.COMPLETE) { ret true; }
+    ret (d.wire_pos == d.wire_len || d.stream_end) && pull_wire(exchange, now);
+}
+
+fun pump_whole(exchange: *Exchange, now: time.Instant) Status {
+    val call: *calls.Call    = ?exchange.call;
+    val d:    *codec.Decoder = exchange.decoder;
+    for {
+        if (!pump_step(exchange, now)) { ret FAILED; }
+        if (d.stream_end && call.state == calls.COMPLETE) {
+            call.parsed.body = view.view(d.caller_buf, d.out_len);
+            ret OK;
+        }
+        if (call.state == calls.BROKEN) { ret FAILED; }
+        if (pump_next(exchange, now))   { cnt; }
+        ret PENDING;
+    }
+}
+
+fun pump_streamed(exchange: *Exchange, now: time.Instant, piece: *view.View) Status {
+    val call: *calls.Call    = ?exchange.call;
+    val d:    *codec.Decoder = exchange.decoder;
+    if (d.out_lent) {
+        d.out_len  = 0;
+        d.out_lent = false;
+    }
+    for {
+        if (!pump_step(exchange, now)) { ret FAILED; }
+        if (d.out_len > 0) {
+            d.out_lent = true;
+            @piece     = view.view(d.caller_buf, d.out_len);
+            ret OK;
+        }
+        if (d.stream_end && call.state == calls.COMPLETE) { ret END; }
+        if (call.state == calls.BROKEN)                   { ret FAILED; }
+        if (pump_next(exchange, now))                     { cnt; }
+        ret PENDING;
+    }
 }
 
 # a runtime, its driver, system name resolution and one client, for a thread

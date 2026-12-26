@@ -12,6 +12,7 @@
 # caller to take, and the caller's next ask makes it READING again.
 
 use fetch.client.cause;
+use fetch.client.codec;
 use fetch.client.version;
 use fetch.client.wire;
 use http.core.field;
@@ -42,56 +43,60 @@ pub val BROKEN:   State = 6;
 pub val NO_STREAM: u64 = 0xffffffffffffffff;
 
 # ---
-# message:       the request
-# encoded:       the request as http/1.1 writes it, which every request is
-#                checked by, whatever carries it
-# encoded_len:   how many bytes that is
-# encoded_body:  how many of them are body. the rest of it goes from the message
-# buffer:        where the body goes, behind the bytes held at its front
-# capacity:      how many bytes it holds
-# items:         storage for the response's fields
-# item_capacity: how many it holds
-# limits:        the limits those are held to
-# max_body:      the most body bytes accepted
-# streamed:      the response is handed over from its head on
-# reader:        the response being read, its fields' text and the count held
-# parsed:        the response so far
-# body_bytes:    how many body bytes have arrived in all
-# state:         how far it has come
-# cause:         why it is BROKEN
-# sent:          how much of the request a lane has sent, in the lane's terms
-# stream:        the stream that carries it, where a connection has several
-# generation:    that stream's
-# answered:      part of a response has arrived, so the caller may have seen it
-# unprocessed:   the peer said it did nothing with the request
-# ended:         the peer has sent all of the response, and what is not here
-#                waits in the lane
-# lent:          the body held is the caller's until it asks for more
-# version:       the version it is carried over, or ANY before it is
-# alert:         how TLS failed, when that is why it is BROKEN
-# refusal:       the status a proxy refused with, when that is why
-# bound:         a connection has it, and may touch it and its buffers
-# stirred:       something happened to it that its owner has not been told of
-# began_at:      when its connection took it
-# progressed_at: when it last moved, or began to wait on the peer again
-# next:          its neighbours among the calls of its connection
-# prev:          see `next`
+# message:        the request
+# encoded:        the request as http/1.1 writes it, which every request is
+#                 checked by, whatever carries it
+# encoded_len:    how many bytes that is
+# encoded_body:   how many of them are body. the rest of it goes from the message
+# buffer:         where the body goes, behind the bytes held at its front
+# capacity:       how many bytes it holds
+# items:          storage for the response's fields
+# item_capacity:  how many it holds
+# limits:         the limits those are held to
+# max_body:       the most body bytes accepted on the wire
+# plain_max_body: the most decoded body bytes accepted by the request
+# decompress:     whether compressed responses are decoded
+# streamed:       the response is handed over from its head on
+# reader:         the response being read, its fields' text and the count held
+# parsed:         the response so far
+# body_bytes:     how many body bytes have arrived in all
+# state:          how far it has come
+# cause:          why it is BROKEN
+# sent:           how much of the request a lane has sent, in the lane's terms
+# stream:         the stream that carries it, where a connection has several
+# generation:     that stream's
+# answered:       part of a response has arrived, so the caller may have seen it
+# unprocessed:    the peer said it did nothing with the request
+# ended:          the peer has sent all of the response, and what is not here
+#                 waits in the lane
+# lent:           the body held is the caller's until it asks for more
+# version:        the version it is carried over, or ANY before it is
+# alert:          how TLS failed, when that is why it is BROKEN
+# refusal:        the status a proxy refused with, when that is why
+# bound:          a connection has it, and may touch it and its buffers
+# stirred:        something happened to it that its owner has not been told of
+# began_at:       when its connection took it
+# progressed_at:  when it last moved, or began to wait on the peer again
+# next:           its neighbours among the calls of its connection
+# prev:           see `next`
 pub rec Call {
     message:      wire.Message;
     encoded:      *u8;
     encoded_len:  usize;
     encoded_body: usize;
 
-    buffer:        *u8;
-    capacity:      usize;
-    items:         *field.Field;
-    item_capacity: usize;
-    limits:        field.Limits;
-    max_body:      u64;
-    streamed:      bool;
-    reader:        wire.Reader;
-    parsed:        wire.Parsed;
-    body_bytes:    u64;
+    buffer:         *u8;
+    capacity:       usize;
+    items:          *field.Field;
+    item_capacity:  usize;
+    limits:         field.Limits;
+    max_body:       u64;
+    plain_max_body: u64;
+    decompress:     bool;
+    streamed:       bool;
+    reader:         wire.Reader;
+    parsed:         wire.Parsed;
+    body_bytes:     u64;
 
     state:         State;
     cause:         cause.Cause;
@@ -229,6 +234,18 @@ pub fun answer(call: *Call, status: u16, fields: *field.Field, count: usize) cau
     if (!wire.adopt_head(?call.reader, call.items, call.item_capacity, call.limits,
         status, fields, count, ?call.parsed)) { ret cause.TOO_LARGE; }
     ret cause.NONE;
+}
+
+# adjust framing limits once the final response head has arrived
+pub fun on_headed(call: *Call) {
+    if (!call.decompress) { ret; }
+    val enc: codec.Encoding = codec.response_encoding(call.message.method,
+        call.parsed.status, call.parsed.fields);
+    if (enc == codec.NONE) {
+        call.max_body = call.plain_max_body;
+        ret;
+    }
+    if (enc != codec.INVALID) { call.streamed = true; }
 }
 
 # take `count` body bytes that were placed at `space`, no more than `allowance`

@@ -627,6 +627,7 @@ fun take_head(session: *Session, value: *call.Call, event: engine_h3.Event) {
     var why:  cause.Cause           = call.answer(value, head.status,
         ?head.fields[head.regular_offset], head.count - head.regular_offset);
     engine_h3.release_event[quic.Quic](?core_of(session).engine, event.stream_id, event.generation);
+    if (why == cause.NONE)                                               { call.on_headed(value); }
     if (event.end_stream)                                                { value.ended = true; }
     or (head.has_content_length && head.content_length > value.max_body) { why = cause.TOO_LARGE; }
     if (why != cause.NONE) {
