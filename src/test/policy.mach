@@ -9,6 +9,8 @@ use fetch.client.redirect;
 #[testing]
 use fetch.client.retry;
 #[testing]
+use fetch.client.url;
+#[testing]
 use fetch.clock;
 #[testing]
 use fetch.test.script;
@@ -177,6 +179,65 @@ test redirects__a_streamed_response_is_the_last_one {
     script.end(?server);
     if (server.accepted != 1)  { ret 5; }
     if (!script.close(?asker)) { ret 6; }
+}
+
+#[testing]
+rec HopGuard {
+    calls:   usize;
+    blocked: str;
+    last:    [64]u8;
+    len:     usize;
+}
+
+#[testing]
+fun allow_hop(context: ptr, target: *url.Target) bool {
+    val guard: *HopGuard = context::*HopGuard;
+    guard.calls = guard.calls + 1;
+    var n: usize = target.path.len;
+    if (n > 64) { n = 64; }
+    var i: usize = 0;
+    for (i < n) {
+        guard.last[i] = target.path.data[i];
+        i             = i + 1;
+    }
+    guard.len = n;
+    ret !view.view_eq_str(target.path, guard.blocked);
+}
+
+test redirects__allow_hook_checks_each_hop_before_connecting {
+    var server: script.Server;
+    var asker:  script.Asker;
+    if (!script.listen(?server) || !script.open(?asker)) { ret 1; }
+    script.then(?server, "HTTP/1.1 302 Found\r\nlocation: /b\r\ncontent-length: 0\r\n\r\n");
+    script.then(?server, OK_HI);
+    if (!script.start(?server)) { ret 2; }
+
+    var guard: HopGuard       = HopGuard{blocked: "/forbidden"};
+    var value: client.Request = script.ask(?asker, method.GET, "http://127.0.0.1:@/a", server.port);
+    value.redirects           = redirect.up_to(2);
+    value.redirects.fn_allow  = allow_hop;
+    value.redirects.allow_ctx = (?guard)::ptr;
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.OK
+        || !script.answered(?asker, 200, "hi", "http://127.0.0.1:@/b", server.port)) { ret 3; }
+    script.end(?server);
+    if (guard.calls != 1 || !view.view_eq_str(view.view(?guard.last[0], guard.len), "/b")) { ret 4; }
+    if (!script.close(?asker))                                                             { ret 5; }
+
+    # a denied hop fails before resolving or connecting to the target
+    if (!script.listen(?server) || !script.open(?asker)) { ret 6; }
+    script.then(?server, "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/forbidden\r\ncontent-length: 0\r\n\r\n");
+    if (!script.start(?server)) { ret 7; }
+
+    guard                     = HopGuard{blocked: "/forbidden"};
+    value                     = script.ask(?asker, method.GET, "http://127.0.0.1:@/a", server.port);
+    value.redirects           = redirect.up_to(2);
+    value.redirects.fn_allow  = allow_hop;
+    value.redirects.allow_ctx = (?guard)::ptr;
+    if (client.fetch(?asker.loop, ?asker.exchange, value) != client.FAILED
+        || client.cause(?asker.exchange) != client.CAUSE_REDIRECT) { ret 8; }
+    script.end(?server);
+    if (server.served != 1 || guard.calls != 1) { ret 9; }
+    if (!script.close(?asker))                  { ret 10; }
 }
 
 #[testing]
