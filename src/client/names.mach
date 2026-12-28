@@ -337,6 +337,7 @@ fun fixture_close(fixture: *Fixture) bool {
         rounds = rounds + 1;
     }
     wake.dnit(?fixture.wakes);
+    io_runtime.close(?fixture.runtime);
     io_runtime.dnit(?fixture.runtime);
     ret status == OK;
 }
