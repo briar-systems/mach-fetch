@@ -1381,9 +1381,13 @@ pub fun open_loop(loop: *Loop, trust: *cert.TrustStore) bool {
         ret false;
     }
     loop.names_live = true;
-    if (!make(?loop.client, system_addresses(?loop.names))
-        || !attach(?loop.client, ?loop.driver, plane)
+    val made_client: bool = make(?loop.client, system_addresses(?loop.names));
+    if (!made_client || !attach(?loop.client, ?loop.driver, plane)
         || !set_trust(?loop.client, trust)) {
+        # no request has started, so neither close can have work pending
+        if (made_client) { shutdown(?loop.client); }
+        names.close(?loop.names);
+        loop.names_live = false;
         release_loop(loop);
         ret false;
     }
@@ -2530,6 +2534,15 @@ fun serve_events(argument: *u8) {
     val reply:    str                        = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: one\n\nevent: last\ndata: two\n\n";
     tcp.stream_write(?peer.stream, reply, str_len(reply));
     got = tcp.stream_read(?peer.stream, ?received[0], 1024);
+}
+
+# a rejected trust store leaves no resolver registered with the runtime
+test open_loop__empty_trust {
+    var loop:  Loop;
+    var trust: cert.TrustStore;
+    if (open_loop(?loop, ?trust))                                            { ret 1; }
+    if (loop.live || loop.client.live || loop.names_live || loop.names.live) { ret 2; }
+    if (!loop.runtime.destroyed)                                             { ret 3; }
 }
 
 # a loop opens in memory that was used before, as an allocator hands it out
