@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-28
+
+### Fixed
+
+- Closing a fetch loop now releases the I/O runtime. On Linux, each loop left two file descriptors open, so long-running programs could run out of them (#52).
+
 ## [0.9.0] - 2026-12-26
 
 ### Changed
