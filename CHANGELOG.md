@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-28
+
+### Fixed
+
+- When an empty trust store prevents a loop from opening, fetch now stops the resolver and releases the runtime. Each failed attempt on Linux left a worker thread and two file descriptors behind (#55).
+
 ## [0.9.1] - 2026-12-28
 
 ### Fixed
