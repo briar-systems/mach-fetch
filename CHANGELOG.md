@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A host with more than eight addresses is reached. It failed with `CAUSE_ADDRESS`, as if it had no address (#62).
+- The addresses tried of such a host are of both kinds where it has both, not its first eight, which could all be IPv6 on a network without it (#62).
+
 ## [0.9.4] - 2026-12-29
 
 ### Added
