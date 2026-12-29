@@ -37,6 +37,8 @@ pub val PARSE_OK:         Parse = 1;
 pub val PARSE_INCOMPLETE: Parse = 2;
 pub val PARSE_INVALID:    Parse = 3;
 pub val PARSE_LIMIT:      Parse = 4;
+# the peer closed before the response had ended
+pub val PARSE_CUT: Parse = 5;
 
 # one request, as every version of http is told it
 # ---
@@ -206,7 +208,8 @@ pub fun begin(r: *Reader, request: method.Kind, items: *field.Field, capacity: u
 # len:    how many bytes the two are
 # eof:    the peer has closed, which ends a body framed by the close
 # output: the response as far as it has been read
-# ret:    PARSE_OK once it has ended, PARSE_INCOMPLETE, PARSE_LIMIT or PARSE_INVALID
+# ret:    PARSE_OK once it has ended, PARSE_INCOMPLETE, PARSE_CUT, PARSE_LIMIT or
+#         PARSE_INVALID
 pub fun read(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Parse {
     val outcome: Parse = decode(r, data, len, eof, output);
     output.body = view.view(data, r.held);
@@ -284,7 +287,7 @@ fun decode(r: *Reader, data: *u8, len: usize, eof: bool, output: *Parsed) Parse 
 
     # a body framed by the close ends here, and any other was cut short
     val last: parser.Feed = parser.finish_eof(?r.parser, true);
-    if (last.status != parser.PARSE_MESSAGE) { ret PARSE_INVALID; }
+    if (last.status != parser.PARSE_MESSAGE) { ret PARSE_CUT; }
     output.behind   = 0;
     output.reusable = false;
 
@@ -650,7 +653,7 @@ test read__waits_for_a_whole_body {
     if (reads("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel", method.GET, false, ?p, ?data) != PARSE_INCOMPLETE) { ret 1; }
     if (reads("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello", method.GET, false, ?p, ?data) != PARSE_OK)       { ret 2; }
     if (p.status != 200 || !view.view_eq_str(p.body, "hello") || !p.reusable)                                       { ret 3; }
-    if (reads("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel", method.GET, true, ?p, ?data) != PARSE_INVALID)     { ret 4; }
+    if (reads("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel", method.GET, true, ?p, ?data) != PARSE_CUT)         { ret 4; }
 }
 
 test read__decodes_chunked_in_place {

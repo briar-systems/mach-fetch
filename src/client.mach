@@ -26,6 +26,10 @@
 # reuses it, which goes to another once when its request is safe to send twice.
 # one the peer says it never began on is sent again whatever it is.
 #
+# a request that is safe to send twice and has `retries` is also sent again when its
+# connection is lost or its peer goes silent, as long as its caller has seen nothing
+# of a response. a whole response is seen at its end and a streamed one from its head.
+#
 # every response is read through one window, the exchange's response buffer. a
 # whole response is held there until its last byte has arrived, so it has to
 # fit. a streamed one is lent to the caller a piece at a time by `body`, and
@@ -168,6 +172,11 @@ pub val CAUSE_VERSION:   Cause = causes.VERSION;
 pub val CAUSE_REDIRECT:  Cause = causes.REDIRECT;
 pub val CAUSE_PROXY:     Cause = causes.PROXY;
 
+# what a cause says, for a message to a person
+pub fun cause_text(why: Cause) str {
+    ret causes.text(why);
+}
+
 # one request. every view, and the headers, stay alive and unchanged until the
 # exchange carrying it completes. the client writes host, content-length and
 # connection itself, and a user-agent unless the headers carry one. a timeout
@@ -188,7 +197,8 @@ pub rec Request {
     # `retries` send it again after it may have arrived
     replay_safe: bool;
     # how long the exchange may go without progress while it waits on the peer.
-    # zero leaves it to timeout_ns alone
+    # zero leaves it to timeout_ns alone. `retries` count each wait on its own, and
+    # the connection that was silent is not used again
     idle_timeout_ns: u64;
     # the response is ready at its head, and `body` pulls the rest
     streamed: bool;
@@ -199,7 +209,8 @@ pub rec Request {
     version: version.Version;
     # what is done about a redirect
     redirects: redirect.Policy;
-    # when it is sent again to an origin that did not answer, or is too busy
+    # when it is sent again to an origin that did not answer, or not to the end, or
+    # is too busy
     retries: retry.Policy;
 }
 
@@ -360,6 +371,9 @@ val KEPT: Verdict = 1;
 val MOVES: Verdict = 2;
 # the request is sent again
 val REPEATS: Verdict = 3;
+# it is a whole one that will be the caller's at its end, and is judged again when it
+# is lost before that
+val ARRIVES: Verdict = 4;
 
 # ---
 # client:           the client it was begun on
@@ -810,7 +824,7 @@ fun connect(exchange: *Exchange, now: time.Instant) bool {
     if (asked == version.ANY) { speaks = origins.speaks(?client.shared.known, target, now); }
     value = client.connections;
     for (value != nil) {
-        if (connection.opening(value) && value.plan.asked == asked
+        if (connection.opening(value) && !value.spent && value.plan.asked == asked
             && connection.leads_to(value, target, via)
             && (speaks != version.HTTP11 || value.plan.quic != 0 || value.calls.count == 0)) {
             ret join(exchange, value, now);
@@ -847,17 +861,19 @@ fun join(exchange: *Exchange, value: *connection.Connection, now: time.Instant) 
 }
 
 # whether a request that failed did so for a reason that may have passed, and
-# sending it again does no harm. nothing is sent twice once any of a response has
-# arrived, since the caller may have seen it
+# sending it again does no harm. nothing is sent twice once its caller has seen any
+# of a response, which `judge` and `settle` see to
 fun harmless(exchange: *Exchange) bool {
     val call: *calls.Call = ?exchange.call;
-    if (call.answered)    { ret false; }
-    if (call.unprocessed) { ret true; }
+    if (call.unprocessed && !call.answered) { ret true; }
 
     # the peer never had any of it, and a proxy that says 5xx could not reach it now
     if (call.cause == CAUSE_PROXY)                                                                   { ret call.refusal >= 500; }
     if (call.cause == CAUSE_ADDRESS || call.cause == CAUSE_CONNECT || call.cause == CAUSE_HANDSHAKE) { ret true; }
-    ret exchange.replayable && (call.cause == CAUSE_WRITE || call.cause == CAUSE_READ);
+
+    # the peer may have had it, whether or not it said so
+    ret exchange.replayable
+        && (call.cause == CAUSE_WRITE || call.cause == CAUSE_READ || call.cause == CAUSE_TIMEOUT);
 }
 
 # whether the request's policy has it sent again, which `resume_at` is then set for
@@ -874,25 +890,40 @@ fun patient(exchange: *Exchange, asked: u64, now: time.Instant) bool {
     ret true;
 }
 
+# how long the origin asks to be left alone, zero when its response says no such thing
+fun asked_for(exchange: *Exchange) u64 {
+    val call: *calls.Call = ?exchange.call;
+    if (!calls.headed(call) || !retry.busy(call.parsed.status)) { ret 0; }
+    ret retry.asked(call.parsed.fields);
+}
+
 # decides what becomes of a call whose response has its head, or that failed
+# without one
 fun judge(exchange: *Exchange, now: time.Instant) Verdict {
     val call: *calls.Call = ?exchange.call;
-    if (calls.headed(call)) {
-        if (exchange.request.redirects.limit != 0
-            && redirect.location(call.parsed.status, call.parsed.fields).len != 0) { ret MOVES; }
-        if (retry.busy(call.parsed.status) && exchange.replayable
-            && patient(exchange, retry.asked(call.parsed.fields), now)) { ret REPEATS; }
-        ret KEPT;
-    }
+    if (!calls.headed(call)) { ret judge_failure(exchange, now); }
+
+    if (exchange.request.redirects.limit != 0
+        && redirect.location(call.parsed.status, call.parsed.fields).len != 0) { ret MOVES; }
+    if (retry.busy(call.parsed.status) && exchange.replayable
+        && patient(exchange, asked_for(exchange), now)) { ret REPEATS; }
+    if (exchange.request.streamed) { ret KEPT; }
+    ret ARRIVES;
+}
+
+# decides what becomes of a call that failed before its caller saw any of a response
+fun judge_failure(exchange: *Exchange, now: time.Instant) Verdict {
+    val call: *calls.Call = ?exchange.call;
     if (!harmless(exchange)) { ret KEPT; }
 
     # a request its peer never began on goes to another connection at once, a bounded
     # number of times. so does one that met a kept connection the peer had closed
     # while it sat unused, once
     exchange.resume_at = now;
-    if (call.unprocessed && exchange.attempts < MAX_ATTEMPTS)                       { ret REPEATS; }
-    if (exchange.reused && (call.cause == CAUSE_WRITE || call.cause == CAUSE_READ)) { ret REPEATS; }
-    if (patient(exchange, 0, now))                                                  { ret REPEATS; }
+    if (call.unprocessed && exchange.attempts < MAX_ATTEMPTS) { ret REPEATS; }
+    if (exchange.reused && !call.answered
+        && (call.cause == CAUSE_WRITE || call.cause == CAUSE_READ)) { ret REPEATS; }
+    if (patient(exchange, asked_for(exchange), now)) { ret REPEATS; }
     ret KEPT;
 }
 
@@ -905,6 +936,9 @@ fun carry(exchange: *Exchange, now: time.Instant) {
         if (!connect(exchange, now)) { calls.fail(call, CAUSE_CAPACITY); }
     }
     if (calls.in_flight(call) && expired(exchange, now)) {
+        # short of the deadline it is silence that ran out, and a silent connection
+        # gets no other call
+        if (call.bound && time.instant_before(now, exchange.deadline)) { exchange.connection.spent = true; }
         calls.fail(call, CAUSE_TIMEOUT);
         if (call.bound) { connection.leave(exchange.connection, call, now); }
     }
@@ -998,6 +1032,36 @@ fun resumes(exchange: *Exchange, now: time.Instant) bool {
     ret true;
 }
 
+# takes in a response that is the caller's. a whole one that was lost on its way is
+# judged again, once, as its caller has seen nothing of it
+# ---
+# ret: what the caller is told, while the verdict is still KEPT or ARRIVES
+fun settle(exchange: *Exchange, now: time.Instant) Status {
+    val status: Status = take(exchange, now);
+    if (exchange.verdict == ARRIVES && status != PENDING) {
+        exchange.verdict = KEPT;
+        if (status == FAILED) { exchange.verdict = judge_failure(exchange, now); }
+    }
+    ret status;
+}
+
+# how far a response that is the caller's has come, decoded where that was asked for
+fun take(exchange: *Exchange, now: time.Instant) Status {
+    val call: *calls.Call = ?exchange.call;
+    if (exchange.decode_failed) { ret FAILED; }
+    if (calls.headed(call)) {
+        if (exchange.decoder == nil && !prepare_decoder(exchange, now)) { ret FAILED; }
+        if (exchange.decoder != nil) {
+            if (exchange.decoder.failed)   { ret FAILED; }
+            if (exchange.request.streamed) { ret OK; }
+            ret pump_whole(exchange, now);
+        }
+    }
+    if (calls.ready(call))          { ret OK; }
+    if (call.state == calls.BROKEN) { ret FAILED; }
+    ret PENDING;
+}
+
 # advances the exchange by whatever has completed. never waits.
 # ---
 # exchange: the exchange, begun
@@ -1019,21 +1083,11 @@ pub fun poll(exchange: *Exchange, now: time.Instant) Status {
         if (exchange.verdict == OPEN) {
             if (!calls.headed(call) && call.state != calls.BROKEN) { ret PENDING; }
             exchange.verdict = judge(exchange, now);
-            if (exchange.verdict != KEPT) { turn_away(exchange, now); }
+            if (exchange.verdict == MOVES || exchange.verdict == REPEATS) { turn_away(exchange, now); }
         }
-        if (exchange.verdict == KEPT) {
-            if (exchange.decode_failed) { ret FAILED; }
-            if (calls.headed(call)) {
-                if (exchange.decoder == nil && !prepare_decoder(exchange, now)) { ret FAILED; }
-                if (exchange.decoder != nil) {
-                    if (exchange.decoder.failed)   { ret FAILED; }
-                    if (exchange.request.streamed) { ret OK; }
-                    ret pump_whole(exchange, now);
-                }
-            }
-            if (calls.ready(call))          { ret OK; }
-            if (call.state == calls.BROKEN) { ret FAILED; }
-            ret PENDING;
+        if (exchange.verdict == KEPT || exchange.verdict == ARRIVES) {
+            val status: Status = settle(exchange, now);
+            if (exchange.verdict != REPEATS) { ret status; }
         }
 
         # it goes on once its last connection has let it go
@@ -2087,7 +2141,12 @@ fun duplex_begin(d: *Duplex, value: Request) bool {
         or (!duplex_secure(d)) { ret false; }
     }
     or (stage(?d.fixture.engine) != WRITING) { ret false; }
+    ret duplex_read_head(d);
+}
 
+# has the peer read a request to the end of its head
+#[testing]
+fun duplex_read_head(d: *Duplex) bool {
     var received: [1024]u8;
     var total:    usize = 0;
     for (total < 4 || received[total - 1] != '\n' || received[total - 3] != '\n') {
@@ -2106,6 +2165,30 @@ fun duplex_begin(d: *Duplex, value: Request) bool {
         total = total + read.ok;
     }
     ret true;
+}
+
+# turns until the request has been sent again so many times, and has the peer take the
+# connection it comes on, which is always another
+#[testing]
+fun duplex_again(d: *Duplex, repeats: usize) bool {
+    var rounds: usize = 0;
+    for (rounds < 256 && (d.fixture.engine.repeats != repeats || stage(?d.fixture.engine) != READING)) {
+        turn_fixture(?d.fixture, 10);
+        rounds = rounds + 1;
+    }
+    ret d.fixture.engine.repeats == repeats && stage(?d.fixture.engine) == READING
+        && peer_accept(?d.peer) && duplex_read_head(d);
+}
+
+# has the client take in `count` body bytes of the response on its way
+#[testing]
+fun duplex_taken(d: *Duplex, count: u64) bool {
+    var rounds: usize = 0;
+    for (rounds < 256 && d.fixture.engine.call.body_bytes != count) {
+        turn_fixture(?d.fixture, 10);
+        rounds = rounds + 1;
+    }
+    ret d.fixture.engine.call.body_bytes == count;
 }
 
 #[testing]
@@ -2382,11 +2465,88 @@ test body__waits_on_a_slow_caller_without_reading_or_timing_out {
     ret over_both(slow_caller);
 }
 
+# a request is sent up to so many times in all, without a wait
+#[testing]
+fun at_once(attempts: usize) retry.Policy {
+    ret retry.Policy{attempts: attempts};
+}
+
+# a request for a whole response, with five seconds of patience
+#[testing]
+fun patient_request(kind: method.Kind) Request {
+    var value: Request = request(kind, view.view(nil, 0));
+    value.idle_timeout_ns = 5000000000;
+    value.retries         = at_once(4);
+    ret value;
+}
+
+test retries__a_whole_response_silent_or_cut_part_way {
+    var d:    Duplex;
+    val part: str = "HTTP/1.1 200 OK\r\ncontent-length: 40\r\n\r\n0123456789abcdefghijklmnopqrst";
+    # the buffer holds one response, and not what was left of another before it
+    if (!duplex_make(?d, false, 64) || !duplex_begin(?d, patient_request(method.GET))
+        || !advance(?d.fixture, READING, 256)) { ret 1; }
+    pass(6000);
+    if (!duplex_again(?d, 1) || !duplex_text(?d, part) || !duplex_taken(?d, 30)) { ret 2; }
+    pass(6000);
+    if (!duplex_again(?d, 2) || !duplex_text(?d, part) || !duplex_end(?d, false)) { ret 3; }
+    if (!duplex_again(?d, 3)
+        || !duplex_text(?d, "HTTP/1.1 200 OK\r\ncontent-length: 40\r\n\r\nABCDEFGHIJ0123456789abcdefghijklmnopqrst")) { ret 4; }
+    if (run_until_settled(?d.fixture, 256) != OK
+        || !view.view_eq_str(response(?d.fixture.engine).body, "ABCDEFGHIJ0123456789abcdefghijklmnopqrst")) { ret 5; }
+    if (!duplex_destroy(?d)) { ret 6; }
+}
+
+# "hello" as zstd, in a block of three bytes and one of two
+#[testing]
+val ZSTD_HELLO: [17]u8 = [17]u8{0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05, 0x18, 0x00, 0x00, 'h', 'e', 'l',
+    0x11, 0x00, 0x00, 'l', 'o'};
+
+test retries__a_decoded_response_from_its_start {
+    var d:     Duplex;
+    val head:  str     = "HTTP/1.1 200 OK\r\ncontent-encoding: zstd\r\ncontent-length: 17\r\n\r\n";
+    var value: Request = patient_request(method.GET);
+    value.decompress = true;
+    if (!duplex_make(?d, false, 8192) || !duplex_begin(?d, value) || !duplex_text(?d, head)
+        || !duplex_send(?d, ?ZSTD_HELLO[0], 12) || !duplex_taken(?d, 12)) { ret 1; }
+    pass(6000);
+    if (!duplex_again(?d, 1) || !duplex_text(?d, head) || !duplex_send(?d, ?ZSTD_HELLO[0], 17)) { ret 2; }
+    if (run_until_settled(?d.fixture, 256) != OK
+        || !view.view_eq_str(response(?d.fixture.engine).body, "hello")) { ret 3; }
+    if (!duplex_destroy(?d)) { ret 4; }
+}
+
+# a request that may not be sent twice, whose response stops part way
+#[testing]
+fun unsafe_to_repeat(cut: bool) i32 {
+    var d:   Duplex;
+    var why: Cause = CAUSE_TIMEOUT;
+    if (!duplex_make(?d, false, 8192) || !duplex_begin(?d, patient_request(method.POST))
+        || !duplex_text(?d, "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhi") || !duplex_taken(?d, 2)) { ret 1; }
+    if (cut) {
+        why = CAUSE_READ;
+        if (!duplex_end(?d, false)) { ret 2; }
+    }
+    or { pass(6000); }
+    if (run_until_settled(?d.fixture, 256) != FAILED || cause(?d.fixture.engine) != why
+        || d.fixture.engine.repeats != 0) { ret 3; }
+    if (!duplex_destroy(?d)) { ret 4; }
+    ret 0;
+}
+
+test retries__not_what_is_unsafe_once_silent_or_cut {
+    val silent: i32 = unsafe_to_repeat(false);
+    if (silent != 0) { ret silent; }
+    val cut: i32 = unsafe_to_repeat(true);
+    if (cut != 0) { ret 10 + cut; }
+}
+
 #[testing]
 fun silent_peer(secure: bool) i32 {
     var d:     Duplex;
     var value: Request = streamed_request();
     value.idle_timeout_ns = 5000000000;
+    value.retries         = at_once(3);
     if (!duplex_make(?d, secure, 8192) || !duplex_begin(?d, value)
         || !duplex_text(?d, "HTTP/1.1 200 OK\r\n\r\n")) { ret 1; }
 
@@ -2430,15 +2590,17 @@ test poll__silence_before_the_head_times_out {
 # a peer that sends `reply` and ends without finishing it
 #[testing]
 fun cut_short(secure: bool, reply: str, arrived: str) i32 {
-    var d: Duplex;
-    if (!duplex_make(?d, secure, 8192) || !duplex_begin(?d, streamed_request())
+    var d:     Duplex;
+    var value: Request = streamed_request();
+    value.retries = at_once(3);
+    if (!duplex_make(?d, secure, 8192) || !duplex_begin(?d, value)
         || !duplex_text(?d, reply) || !duplex_end(?d, false)) { ret 1; }
     if (run_until_settled(?d.fixture, 256) != OK || response(?d.fixture.engine).status != 200) { ret 2; }
     if (!duplex_expect(?d, arrived))                                                           { ret 3; }
     var piece: view.View;
-    if (duplex_next(?d, ?piece) != FAILED || cause(?d.fixture.engine) != CAUSE_PROTOCOL) { ret 4; }
-    if (duplex_next(?d, ?piece) != FAILED || piece.len != 0)                             { ret 5; }
-    if (!duplex_destroy(?d))                                                             { ret 6; }
+    if (duplex_next(?d, ?piece) != FAILED || cause(?d.fixture.engine) != CAUSE_READ) { ret 4; }
+    if (duplex_next(?d, ?piece) != FAILED || piece.len != 0)                         { ret 5; }
+    if (!duplex_destroy(?d))                                                         { ret 6; }
     ret 0;
 }
 

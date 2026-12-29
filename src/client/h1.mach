@@ -121,15 +121,12 @@ fun read(line: *pipe.Pipe, value: *call.Call, landed: pipe.Outcome) {
         call.fail(value, cause.TOO_LARGE);
         ret;
     }
-    if (parsed != wire.PARSE_INCOMPLETE) {
-        # what ends before it began was a connection lost, not a response
-        if (!value.answered) { call.fail(value, cause.READ); }
-        or                   { call.fail(value, cause.PROTOCOL); }
+    if (parsed == wire.PARSE_CUT || (parsed == wire.PARSE_INCOMPLETE && landed.lost != cause.NONE)) {
+        call.fail(value, cause.READ);
         ret;
     }
-    if (landed.lost != cause.NONE) {
-        if (!value.answered) { call.fail(value, cause.READ); }
-        or                   { call.fail(value, landed.lost); }
+    if (parsed != wire.PARSE_INCOMPLETE) {
+        call.fail(value, cause.PROTOCOL);
         ret;
     }
 
