@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-29
+
 ### Added
 
 - `client.cause_text` says in words why an exchange failed, for a message to a person (#59).
