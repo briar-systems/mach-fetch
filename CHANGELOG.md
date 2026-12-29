@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `client.cause_text` says in words why an exchange failed, for a message to a person (#59).
+
+### Changed
+
+- A response cut short by the end of its connection fails with `CAUSE_READ`, over every version of HTTP. It was `CAUSE_PROTOCOL` where the peer had closed the connection in order, which now means a malformed response only (#59).
+
+### Fixed
+
+- A request that is `replay_safe` and has `retries` is sent again after its peer was silent for `idle_timeout_ns`, and after a whole response was lost or went silent part way through its body. Both were final before. A streamed response is still final once its head has arrived (#59).
+- A connection whose peer went silent for `idle_timeout_ns` takes no more requests. Over HTTP/2 and HTTP/3 it was used again when the peer had said anything since the request began (#59).
+
 ## [0.9.3] - 2026-12-28
 
 ### Dependencies

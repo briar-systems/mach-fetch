@@ -4,6 +4,8 @@
 # from one that sent too much from one it must not trust. they are the same over
 # every version of http.
 
+use std.types.string.str;
+
 pub def Cause: u8;
 pub val NONE: Cause = 0;
 # the url's host did not resolve, or the url is not http or https
@@ -12,10 +14,10 @@ pub val ADDRESS: Cause = 1;
 # proxy hung up when it was asked for a way
 pub val CONNECT: Cause = 2;
 pub val WRITE:   Cause = 3;
-# the connection was lost, or the peer gave up on the response
+# the connection was lost before the response had ended, or the peer gave up on it
 pub val READ: Cause = 4;
-# the response was not one the codec accepts, or was cut short, or a proxy answered
-# with something else than one
+# the response was not one the codec accepts, or a proxy answered with something else
+# than one
 pub val PROTOCOL: Cause = 5;
 # the response was larger than the request's limit, or a whole one than the
 # response buffer
@@ -44,3 +46,28 @@ pub val VERSION: Cause = 14;
 pub val REDIRECT: Cause = 15;
 # the proxy refused to open a way to the origin
 pub val PROXY: Cause = 16;
+
+# what a cause says, for a message to a person: a clause without a capital or a stop.
+# it names the peer a server, which is the origin or the proxy in front of it
+# ---
+# cause: the cause
+# ret:   the text, which is static
+pub fun text(cause: Cause) str {
+    if (cause == NONE)      { ret "nothing failed"; }
+    if (cause == ADDRESS)   { ret "the server's address was not found"; }
+    if (cause == CONNECT)   { ret "the server could not be connected to"; }
+    if (cause == WRITE)     { ret "the connection was lost while the request was sent"; }
+    if (cause == READ)      { ret "the connection was lost before the response ended"; }
+    if (cause == PROTOCOL)  { ret "the response was malformed"; }
+    if (cause == TOO_LARGE) { ret "the response was too large"; }
+    if (cause == TIMEOUT)   { ret "the server went silent or the time ran out"; }
+    if (cause == TRUST)     { ret "there are no certificates to verify the server against"; }
+    if (cause == HANDSHAKE) { ret "the TLS handshake failed"; }
+    if (cause == UNTRUSTED) { ret "the server's certificate is not trusted"; }
+    if (cause == REQUEST)   { ret "the request is not a valid one"; }
+    if (cause == CAPACITY)  { ret "there is no memory for another connection"; }
+    if (cause == VERSION)   { ret "the server does not speak the version of HTTP asked for"; }
+    if (cause == REDIRECT)  { ret "a redirect was not followed"; }
+    if (cause == PROXY)     { ret "the proxy refused the connection"; }
+    ret "the request failed";
+}

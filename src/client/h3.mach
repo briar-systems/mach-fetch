@@ -105,7 +105,6 @@ rec Core {
 # alarm:    the time either of them waits for
 # heard_at: when the peer last said something
 # over:     it carries nothing more
-# spent:    it takes no more calls
 # ending:   `end` was asked for
 # finished: only its socket and timer are left
 pub rec Session {
@@ -121,7 +120,6 @@ pub rec Session {
     alarm:    alarm.Alarm;
     heard_at: time.Instant;
     over:     bool;
-    spent:    bool;
     ending:   bool;
     finished: bool;
 }
@@ -305,7 +303,7 @@ fun discard(session: *Session, heap: *A.Allocator) bool {
 # whether another call may begin on the connection, as far as is known here. its
 # peer's limit is met in `start`
 pub fun usable(session: *Session) bool {
-    ret session.state == OPEN && !session.over && !session.spent
+    ret session.state == OPEN && !session.over
         && !core_of(session).engine.goaway_received;
 }
 

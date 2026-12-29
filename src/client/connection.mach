@@ -134,6 +134,7 @@ pub rec Plan {
 # session: its http/2 session, when it carries that
 # quic:    its http/3 session, when it carries that
 # calls:   the calls it has
+# spent:   its peer went silent, so it takes no more calls. the ones it has go on
 # served:  how many it has carried to their end
 # rested:  when it was last left without a call
 pub rec Connection {
@@ -148,6 +149,7 @@ pub rec Connection {
     session: *h2.Session;
     quic:    *h3.Session;
     calls:   call.List;
+    spent:   bool;
     served:  usize;
     rested:  time.Instant;
 }
@@ -172,6 +174,7 @@ pub fun open(shared: *Shared, plan: *Plan, now: time.Instant) *Connection {
     connection.session = nil;
     connection.quic    = nil;
     connection.calls   = call.empty();
+    connection.spent   = false;
     connection.served  = 0;
     connection.rested  = now;
     race.make(?connection.race, ?shared.heap, shared.driver, (connection)::ptr, landed);
@@ -205,6 +208,7 @@ pub fun resting(connection: *Connection) bool {
 # now:        the time
 # ret:        false when it has none
 pub fun join(connection: *Connection, value: *call.Call, now: time.Instant) bool {
+    if (connection.spent) { ret false; }
     if (opening(connection)) {
         call.bind(?connection.calls, value, version.ANY, now);
         ret true;
@@ -258,15 +262,11 @@ pub fun leave(connection: *Connection, value: *call.Call, now: time.Instant) {
         # a peer that has been silent since the call began is no peer to send
         # the next one to
         if (connection.speaks == version.HTTP2) {
-            if (time.instant_before(connection.session.heard_at, value.began_at)) {
-                connection.session.spent = true;
-            }
+            if (time.instant_before(connection.session.heard_at, value.began_at)) { connection.spent = true; }
             h2.drop(connection.session, value);
         }
         or {
-            if (time.instant_before(connection.quic.heard_at, value.began_at)) {
-                connection.quic.spent = true;
-            }
+            if (time.instant_before(connection.quic.heard_at, value.began_at)) { connection.spent = true; }
             h3.drop(connection.quic, value);
         }
         call.release(?connection.calls, value);
@@ -352,10 +352,10 @@ fun sweep(connection: *Connection, now: time.Instant) {
         value = next;
     }
     if (connection.speaks == version.HTTP2) {
-        reusable = h2.usable(connection.session) || connection.calls.count != 0;
+        reusable = (!connection.spent && h2.usable(connection.session)) || connection.calls.count != 0;
     }
     or (connection.speaks == version.HTTP3) {
-        reusable = h3.usable(connection.quic) || connection.calls.count != 0;
+        reusable = (!connection.spent && h3.usable(connection.quic)) || connection.calls.count != 0;
     }
     if (!reusable) { close(connection, now); }
 }

@@ -20,6 +20,8 @@ use tls_peer: fetch.client.peer;
 #[testing]
 use fetch.client.race;
 #[testing]
+use fetch.client.retry;
+#[testing]
 use fetch.client.url;
 #[testing]
 use fetch.client.version;
@@ -305,6 +307,17 @@ fun answered(index: usize, text: str) bool {
     val response: client.Response = client.response(?bench.slots[index].exchange);
     ret response.status == 200 && response.version == version.HTTP2
         && view.view_eq_str(response.body, text);
+}
+
+# turn until so many body bytes of a response have arrived
+#[testing]
+fun arrived(index: usize, count: u64) bool {
+    var rounds: usize = 0;
+    for (bench.slots[index].exchange.call.body_bytes != count && rounds < 400) {
+        turn();
+        rounds = rounds + 1;
+    }
+    ret bench.slots[index].exchange.call.body_bytes == count;
 }
 
 #[testing]
@@ -667,4 +680,24 @@ test timeout__ends_a_stream_and_a_silent_connection {
     finish(0);
     if (!begin(0, "/b") || !accept() || !asked(1, 1) || !answer(1, 0, "b") || !answered(0, "b")) { ret 6; }
     if (!done())                                                                                 { ret 7; }
+}
+
+test retries__leave_a_connection_silent_or_cut_part_way {
+    var value: client.Request = client.request(method.GET, view.view(nil, 0));
+    value.idle_timeout_ns = 5000000000;
+    value.retries         = retry.Policy{attempts: 3};
+    monotonic.freeze();
+
+    # the peer was heard from after the request had left, and then went silent
+    if (!open(16) || !begin_with(0, "/", value) || !accept() || !asked(0, 1)
+        || !head(0, 0, "") || !send(0, 0, "one", false) || !arrived(0, 3)) { ret 1; }
+    monotonic.skip_waits(true);
+    monotonic.wait_ms(6000);
+    monotonic.skip_waits(false);
+    if (!accept() || !asked(1, 1) || bench.peers[0].count != 1) { ret 2; }
+
+    if (!head(1, 0, "") || !send(1, 0, "two", false) || !arrived(0, 3)) { ret 3; }
+    h2.peer_close(?bench.peers[1]);
+    if (!accept() || !asked(2, 1) || !answer(2, 0, "three") || !answered(0, "three")) { ret 4; }
+    if (!done())                                                                      { ret 5; }
 }

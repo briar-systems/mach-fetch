@@ -93,10 +93,13 @@ ask.retries   = retry.up_to(3);
   request was written for. One from `https` to `http` is refused unless
   `redirects.downgrade` allows it. One past the limit, refused, or to what is no
   http url fails with `CAUSE_REDIRECT`. `Response.url` says which url answered.
-- **Retries.** A request is sent again when the origin could not be reached, and
-  when the connection was lost before any of a response, or the answer was a 429 or
-  503, if it is `replay_safe`. The wait between two attempts doubles, and
-  `retry-after` makes it longer. An answer that asks for more than
+- **Retries.** A request is sent again when the origin could not be reached. If it
+  is `replay_safe` it is also sent again when the answer was a 429 or 503, when the
+  connection was lost, and when the peer went silent for `idle_timeout_ns`, which a
+  request for a whole response has to set. A whole response may be lost part way, as
+  its caller has seen none of it. A streamed one is final from its head on. A
+  connection that went silent is not used again. The wait between two attempts
+  doubles, and `retry-after` makes it longer. An answer that asks for more than
   `retries.longest_ns` is the caller's, as is the last one. The stage is `WAITING`
   meanwhile.
 - **All of it within the request's timeout.** A wait that would outlast it is not
@@ -213,10 +216,11 @@ steps that never wait, for a thread with other work.
   terminates TLS for it.
 - **Failures.** `cause` tells what went wrong: `CAUSE_ADDRESS`, `CAUSE_CONNECT`,
   `CAUSE_TRUST` without anchors, `CAUSE_UNTRUSTED` for a peer that does not
-  verify, `CAUSE_HANDSHAKE` for any other failure of TLS, `CAUSE_PROTOCOL` for
-  a malformed response, `CAUSE_TOO_LARGE` for one past a limit,
-  `CAUSE_REDIRECT` for one not followed, `CAUSE_PROXY` for a proxy that opens no
-  tunnel, `CAUSE_VERSION` and `CAUSE_TIMEOUT`.
+  verify, `CAUSE_HANDSHAKE` for any other failure of TLS, `CAUSE_READ` for a
+  connection lost before the response ended, `CAUSE_PROTOCOL` for a malformed
+  response, `CAUSE_TOO_LARGE` for one past a limit, `CAUSE_REDIRECT` for one not
+  followed, `CAUSE_PROXY` for a proxy that opens no tunnel, `CAUSE_VERSION` and
+  `CAUSE_TIMEOUT`. `cause_text` says it in words.
 - **Memory.** A loop and its exchanges stay where they were made while in use,
   and the anchors stay unchanged while the loop is open. What a request points
   at, its headers included, lives until the exchange completes. A response

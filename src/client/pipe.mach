@@ -365,11 +365,10 @@ fun collect(pipe: *Pipe, step: Step) {
 
     # a peer ends TLS with a close of its own. the socket ending without one cuts
     # what was sent short, even a body framed by the close (rfc 9112 section 9.8)
-    if (step == HANDSHAKE && failed)                { result.lost = proposal.refusal(reason); }
-    or (step == WRITE && failed)                    { result.lost = cause.WRITE; }
-    or (step == READ && !failed)                    { result.end = result.bytes == 0 || origination.peer_closed(pipe.tls); }
-    or (step == READ && reason == tls_error.CLOSED) { result.lost = cause.PROTOCOL; }
-    or (step == READ)                               { result.lost = cause.READ; }
+    if (step == HANDSHAKE && failed) { result.lost = proposal.refusal(reason); }
+    or (step == WRITE && failed)     { result.lost = cause.WRITE; }
+    or (step == READ && !failed)     { result.end = result.bytes == 0 || origination.peer_closed(pipe.tls); }
+    or (step == READ)                { result.lost = cause.READ; }
     land(pipe, step, result);
 }
 

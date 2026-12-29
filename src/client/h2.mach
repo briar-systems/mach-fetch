@@ -28,6 +28,7 @@ use http.core.field;
 use http.core.section;
 use http.core.transport;
 use engine_h2: http.h2.connection;
+use http.h2.frame;
 use http.h2.hpack;
 use A: std.allocator;
 #[testing]
@@ -93,7 +94,6 @@ fun operation_ok(outcome: cancel.Operation) bool {
 # operations:  the scope of the engine's reads and writes
 # control:     the scope of its close
 # over:        the connection carries nothing more
-# spent:       it takes no more calls
 # heard_at:    when the peer last sent anything
 # pool, account, source, borrower: the memory the engine borrows
 pub rec Session {
@@ -109,7 +109,6 @@ pub rec Session {
     operations:  cancel.Scope;
     control:     cancel.Scope;
     over:        bool;
-    spent:       bool;
     heard_at:    time.Instant;
 
     pool:     memory.Memory;
@@ -312,7 +311,7 @@ fun adapter(session: *Session) transport.Adapter {
 # whether another call may begin on the connection, as far as is known here. its
 # peer's limit is met in `start`
 pub fun usable(session: *Session) bool {
-    ret !session.over && !session.spent && !session.engine.goaway_received;
+    ret !session.over && !session.engine.goaway_received;
 }
 
 # give a call a stream
@@ -605,13 +604,21 @@ fun take_reset(session: *Session, value: *call.Call, event: engine_h2.Event) {
     or                                                { give_up(session, value, cause.PROTOCOL); }
 }
 
+# whether the peer's side of the connection ended, between two frames or within one,
+# rather than the engine refusing what came
+fun cut_off(session: *Session) bool {
+    val engine: *engine_h2.Engine = ?session.engine;
+    ret engine.error == engine_h2.ERROR_NONE || engine.error == engine_h2.ERROR_TRANSPORT
+        || (engine.error == engine_h2.ERROR_FRAME && engine.parser.error == frame.ERROR_TRUNCATED);
+}
+
 # the connection is lost, and with it every call still owed something by the peer.
 # one whose response has arrived in full has only its caller to wait for
 fun lose(session: *Session) {
     if (session.over) { ret; }
     session.over = true;
     var why: cause.Cause = cause.PROTOCOL;
-    if (session.engine.error == engine_h2.ERROR_TRANSPORT) { why = cause.READ; }
+    if (cut_off(session)) { why = cause.READ; }
     var value: *call.Call = session.calls.first;
     for (value != nil) {
         if (call.in_flight(value) && !value.ended) { give_up(session, value, why); }
