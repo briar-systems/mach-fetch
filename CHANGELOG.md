@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-28
+
+### Dependencies
+
+- mach-tls `^0.21.5` (briar-systems/mach-tls#216). The check of a server's Finished message now keeps the expected value secret until it is compared. No leak was observed. Applications that pin mach-tls must refresh their pin too.
+
 ## [0.9.2] - 2026-12-28
 
 ### Fixed
