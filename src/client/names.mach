@@ -22,6 +22,8 @@ use io_runtime: std.io.runtime;
 use std.io.wake;
 use std.net.ip;
 use std.net.resolve;
+#[testing]
+use std.net.resolve.shared;
 use resolve_types: std.net.resolve.types;
 use std.sync.cancel;
 use std.sync.thread;
@@ -40,6 +42,10 @@ pub val MAX_ENTRIES: usize = 8;
 # how long an answer, and a refusal, stands before the system is asked again
 pub val ANSWER_NS:  u64 = 60000000000;
 pub val REFUSAL_NS: u64 = 5000000000;
+# an answer is taken whole, however many places it has, since the resolver refuses
+# one past its limit and allocates no more than the answer needs. what is tried of
+# it is `endpoints.choose`'s to say
+val EVERY_ENDPOINT: usize = ~(0::usize);
 
 pub def Status: u8;
 pub val OK:      Status = 1;
@@ -98,7 +104,7 @@ pub fun make(names: *Names, runtime: *io_runtime.Runtime, plane: wake.Waker) boo
     if (!sel pooled.accepted) { ret false; }
     val made: err[resolve_types.Error] = resolve.init_runtime(?names.resolver,
         runtime, ?names.pool, ?names.pages, MAX_ENTRIES,
-        resolve_types.ResultLimits{max_endpoints: endpoints.MAX_ENDPOINTS, max_canonical_name_bytes: 256});
+        resolve_types.ResultLimits{max_endpoints: EVERY_ENDPOINT, max_canonical_name_bytes: 256});
     if (sel made.err) {
         worker_pool.shutdown_drain(?names.pool);
         worker_pool.dnit(?names.pool);
@@ -225,27 +231,15 @@ pub fun resolve_host(names: *Names, host: view.View, port: u16,
     ret submit(names, entry, host);
 }
 
-# the places of an answer, in the order the system would try them but for the two
-# kinds of address taking turns
-fun gather(resolution: *resolve_types.Resolution, output: *endpoints.List) bool {
-    output.count = 0;
-    var i: usize = 0;
-    for (resolution.endpoints != nil && i < resolution.len) {
-        endpoints.add(output, resolution.endpoints[i]);
-        i = i + 1;
-    }
-    endpoints.alternate(output);
-    ret output.count != 0;
-}
-
 fun apply(names: *Names, completion: *resolve_types.Completion) {
     var i: usize = 0;
     for (i < MAX_ENTRIES) {
         val entry: *Entry = ?names.entries[i];
         if (io_route.context(?entry.binding) == completion.context) {
             entry.state = REFUSED;
-            if (!completion.has_error && gather(?completion.resolution, ?entry.answers)) {
-                entry.state = READY;
+            if (!completion.has_error) {
+                endpoints.choose(?entry.answers, completion.resolution.endpoints, completion.resolution.len);
+                if (entry.answers.count != 0) { entry.state = READY; }
             }
             entry.settled = clock.instant();
             if (entry.scope_live) {
@@ -374,5 +368,42 @@ test resolve_host__literal_and_hosts_file_answer {
         ret 4;
     }
     if (!fixture_close(?fixture)) { ret 5; }
+    ret 0;
+}
+
+# a system that knows every host by twelve addresses of one kind, then twelve of the other
+#[testing]
+fun crowd(context: ptr, scope: *cancel.Scope, query: *resolve_types.Query, owner: *A.Allocator,
+    limits: resolve_types.ResultLimits, output: *resolve_types.Resolution) resolve_types.Error {
+    shared.clear(output, owner);
+    var addrs: [24]ip.Addr;
+    var i:     usize = 0;
+    for (i < 12) {
+        var address: ip.IPv6 = ip.ipv6_loopback();
+        address.octets[15] = (i + 1)::u8;
+        addrs[i]           = ip.endpoint_v6(address, 0, 0).addr;
+        addrs[12 + i]      = ip.endpoint(192, 0, 2, (i + 1)::u8, 0).addr;
+        i                  = i + 1;
+    }
+    ret shared.deliver(query, limits, output, ?addrs[0], 24, 0, 0, nil);
+}
+
+test resolve_host__more_places_than_are_tried {
+    var fixture: Fixture;
+    if (!fixture_make(?fixture)) { ret 1; }
+    fixture.names.resolver.fn_adapter = crowd;
+
+    var places: endpoints.List;
+    val host:   view.View = view.view("crowd.test", 10);
+    var status: Status    = resolve_host(?fixture.names, host, 443, ?places);
+    var rounds: usize     = 0;
+    for (status == PENDING && rounds < 500) {
+        io_route.pump(?fixture.runtime, 10);
+        status = resolve_host(?fixture.names, host, 443, ?places);
+        rounds = rounds + 1;
+    }
+    if (!fixture_close(?fixture))                                 { ret 2; }
+    if (status != OK || places.count != endpoints.MAX_ENDPOINTS)  { ret 3; }
+    if (places.items[0].addr.is_v6 == places.items[1].addr.is_v6) { ret 4; }
     ret 0;
 }

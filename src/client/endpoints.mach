@@ -9,7 +9,7 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.view;
 
-# a host with more addresses is as good as reached through these
+# how many places are worth trying. a host may have more, of which `choose` takes these
 pub val MAX_ENDPOINTS: usize = 8;
 
 pub rec List {
@@ -52,17 +52,41 @@ fun lift(list: *List, from: usize, to: usize) {
     list.items[to] = endpoint;
 }
 
-# have the two kinds of address take turns, the system's first choice leading, so
-# that a network with only one of them costs one attempt (rfc 8305 section 4)
-pub fun alternate(list: *List) {
-    var at: usize = 1;
-    for (at < list.count) {
-        var next: usize = at;
-        for (next < list.count
-            && list.items[next].addr.is_v6 == list.items[at - 1].addr.is_v6) { next = next + 1; }
-        if (next == list.count) { ret; }
-        lift(list, next, at);
-        at = at + 1;
+# the first place of one kind of address at or after `from`, or `count`
+fun following(places: *ip.Endpoint, count: usize, from: usize, is_v6: bool) usize {
+    var i: usize = from;
+    for (i < count && (places[i].addr.is_v6 != 0) != is_v6) { i = i + 1; }
+    ret i;
+}
+
+# choose the places to try of all a host has. the two kinds of address take turns,
+# the system's first choice leading, so that a network with only one of them costs
+# one attempt (rfc 8305 section 4), and so that neither kind crowds out the other
+# ---
+# list:   the places chosen, replacing what it held
+# places: every place of the host, in the order the system would try them
+# count:  how many there are
+pub fun choose(list: *List, places: *ip.Endpoint, count: usize) {
+    list.count = 0;
+    if (places == nil || count == 0) { ret; }
+
+    # where to look next for the kind whose turn it is, and for the other
+    var kind:  bool  = places[0].addr.is_v6 != 0;
+    var turn:  usize = 0;
+    var other: usize = 0;
+    for (list.count < MAX_ENDPOINTS) {
+        val at: usize = following(places, count, turn, kind);
+        if (at == count && following(places, count, other, !kind) == count) { ret; }
+        turn = at;
+        if (at < count) {
+            add(list, places[at]);
+            turn = at + 1;
+        }
+
+        val passed: usize = turn;
+        turn  = other;
+        other = passed;
+        kind  = !kind;
     }
 }
 
@@ -106,16 +130,11 @@ fun six(last: u8) ip.Endpoint {
     ret ip.endpoint_v6(address, 80, 0);
 }
 
-test alternate__the_kinds_take_turns {
-    var list: List;
-    add(?list, six(1));
-    add(?list, six(2));
-    add(?list, six(2));
-    add(?list, six(3));
-    add(?list, four(1));
-    add(?list, four(2));
+test choose__the_kinds_take_turns {
+    var places: [6]ip.Endpoint = [6]ip.Endpoint{six(1), six(2), six(2), six(3), four(1), four(2)};
+    var list:   List;
+    choose(?list, ?places[0], 6);
     if (list.count != 5) { ret 1; }
-    alternate(?list);
     if (!same(list.items[0], six(1)) || !same(list.items[1], four(1)) || !same(list.items[2], six(2))
         || !same(list.items[3], four(2)) || !same(list.items[4], six(3))) { ret 2; }
 
