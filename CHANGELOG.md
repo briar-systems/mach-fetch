@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-29
+
 ### Fixed
 
 - A host with more than eight addresses is reached. It failed with `CAUSE_ADDRESS`, as if it had no address (#62).
