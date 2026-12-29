@@ -94,3 +94,9 @@ pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"
 
 [dep.fetch]
 path = "../.."
+
+[dep.deflate]
+pin = "4c6980e8d8fdf7db5cf7eb3f93eaa797d807530a"
+
+[dep.zstd]
+pin = "8731fec92710a0e3dce457767d4370c39b242e3f"
